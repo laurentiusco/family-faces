@@ -7,7 +7,7 @@
 Point it at a folder of family photos to group faces, name everyone with full undo history, build a family tree, and date unlabeled prints.<br />
 Everything runs locally on your machine. No cloud upload, no Python runtime, no local web server.
 
-[Why Family Faces](#why-family-faces) · [What it does](#what-it-does) · [Built with Blood](#built-with-blood) · [Matching accuracy](#matching-accuracy) · [Install](#install) · [CLI](#cli)
+[Why Family Faces](#why-family-faces) · [What it does](#what-it-does) · [Built with Blood](#built-with-blood) · [Matching accuracy](#matching-accuracy) · [System requirements](#system-requirements) · [Install](#install) · [CLI](#cli)
 
 </div>
 
@@ -65,17 +65,33 @@ To enable 50/50 ArcFace + AdaFace matching, place `adaface_ir101_webface12m.onnx
 ./family-faces cluster
 ```
 
+## System requirements
+
+| Component | Minimum | Recommended |
+| --- | --- | --- |
+| Operating system | macOS 15+ (Apple silicon) or Linux (`x86-64-v3` / `arm64`, glibc 2.27+) | macOS 15+ on Apple silicon (CoreML acceleration for ONNX models) |
+| CPU | Apple silicon (`arm64`), `x86-64-v3` (AVX2), or Linux `arm64` (Armv8.2 dotprod; set `BLOOD_CPU=generic` for older arm64) | Apple M1 or newer |
+| Memory (RAM) | 4 GB (browsing, naming, clustering small libraries) | 8 GB+ (running ONNX face models and clustering 10,000+ photos) |
+| Disk space | ~5 MB for the binary + ~20 KB per detected face in `<library>/.family-faces/` | 1.5 GB free if installing all optional ONNX model weights |
+| Build toolchain | [Blood](https://github.com/anomalyco/blood) `0.0.27` and Clang 16+ (or Xcode Command Line Tools on macOS) | Blood `0.0.27` |
+| Windows | Windows 10/11 (`x86-64-v3`, experimental in Blood `0.x`; needs Clang 16+, `lld-link`, MSVC Build Tools, Windows SDK) | macOS or Linux |
+
+Intel macOS is cross-compile only in Blood `0.0.27`.
+
+### Optional runtime dependencies
+
+You do not need ONNX Runtime or any extra CLI tools to build, test, or browse an already-scanned library. Add them as needed:
+
+- **Live face detection, embeddings, and age estimation.** Install ONNX Runtime (`brew install onnxruntime` on macOS, or point `ONNXRUNTIME_LIB` at `libonnxruntime.dylib` / `libonnxruntime.so`) and place ONNX models in `~/.insightface/models/` (or set `FAMILY_FACES_MODELS_DIR`):
+  - Core (`buffalo_l`): `det_10g.onnx`, `w600k_r50.onnx`, `genderage.onnx`, `2d106det.onnx`
+  - Optional: `adaface_ir101_webface12m.onnx` (50/50 ArcFace + AdaFace), `mivolo_v2.onnx` (improved age estimation)
+- **Extra formats and exports.** Auto-detected on `PATH` when present:
+  - `jpegtran` and `exiftool` for lossless JPEG orientation rotation (`orient --apply`)
+  - `sips` (built into macOS) or `djxl` for HEIC and JPEG XL conversion during Inbox import
+  - `ffmpeg` for MP4 encoding of "growing up" face morph videos
+  - Node.js only if you wire up the optional external FamilySearch scripts
+
 ## Install
-
-### Requirements
-
-- [Blood](https://github.com/anomalyco/blood) `0.0.27` and Clang 16+ (macOS 15+ arm64, Linux x86-64-v3, or Linux arm64)
-- Optional for live face detection and embeddings: ONNX Runtime (`brew install onnxruntime`, or point `ONNXRUNTIME_LIB` at `libonnxruntime.dylib` / `.so`) and ONNX models in `~/.insightface/models/` (or `FAMILY_FACES_MODELS_DIR`):
-  - Core models (`buffalo_l`): `det_10g.onnx`, `w600k_r50.onnx`, `genderage.onnx`, `2d106det.onnx`
-  - Optional models: `adaface_ir101_webface12m.onnx`, `mivolo_v2.onnx`
-- Optional system tools for extra formats and exports: `jpegtran` and `exiftool` (lossless JPEG rotation), `sips` or `djxl` (HEIC and JPEG XL conversion), `ffmpeg` (morph MP4 encoding)
-
-### Build and start
 
 ```bash
 git clone https://github.com/laurentiusco/family-faces.git
