@@ -256,17 +256,20 @@ priv fn draw_sidebar(s: AppState, p: Palette, mut v: ui.View<Msg>) {
 
         v.spacer("nav-grow", .Fill, .Fill)
 
-        // Inbox quick action + theme toggle
+        // Inbox quick action + folder picker + theme toggle
         if s.inbox_count > 0 {
             let pbtn = style_btn_primary(mut v, p)
             v.button_box("side-inbox", "Process ${s.inbox_count} inbox", .Fill, .Hug, pbtn, .ProcessInbox)
         }
 
+        let side_btn = style_btn(mut v, p)
+        let folder_lbl = if !s.cfg.configured || s.cfg.library.is_empty() { "Choose photo folder…" } else { "Switch folder…" }
+        v.button_box("side-folder", folder_lbl, .Fill, .Hug, side_btn, .ChooseLibraryFolder)
+
         v.row("side-utils", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-            let btn = style_btn(mut v, p)
             let theme_lbl = if s.dark_mode { "Light" } else { "Dark" }
-            v.button_box("theme-btn", theme_lbl, .Fill, .Hug, btn, .ToggleTheme)
-            v.button_box("help-btn", "?", .Fixed { pt: 36.0 }, .Hug, btn, .ToggleShortcuts)
+            v.button_box("theme-btn", theme_lbl, .Fill, .Hug, side_btn, .ToggleTheme)
+            v.button_box("help-btn", "?", .Fixed { pt: 36.0 }, .Hug, side_btn, .ToggleShortcuts)
         }
 
         // Album faces done progress footer

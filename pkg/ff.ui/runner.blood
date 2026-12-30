@@ -183,7 +183,7 @@ priv fn upload_pending_textures(
 /// Launch the native desktop Family Faces window (`0` on clean exit, `2` if window failed to open).
 pub fn run_desktop_app(
     cfg: ff.core.AppConfig,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, ff.ort.OrtEngine } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host, ff.ort.OrtEngine } {
     let state = init_app_state(cfg)
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()

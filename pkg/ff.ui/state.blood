@@ -265,6 +265,7 @@ pub enum Msg {
     Navigate { route: Route }
     OpenSection { section: Section }
     RefreshAll
+    ChooseLibraryFolder
 
     // Global overlays & shortcuts
     OpenPalette
@@ -734,7 +735,7 @@ pub fn update_app(
     mut s: AppState,
     move msg: Msg,
     mut _cmds: ui.Cmds<Msg>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ff.ort.OrtEngine } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ff.ort.OrtEngine, ui.desktop.Host } {
     match move msg {
         .Noop => {},
         .ToggleTheme => { s.dark_mode = !s.dark_mode },
@@ -770,6 +771,42 @@ pub fn update_app(
         .RefreshAll => {
             reload_library_state(mut s)
             set_toast(mut s, "Library refreshed.", false, false)
+        },
+        .ChooseLibraryFolder => {
+            let start_dir: Option<str> = if !s.cfg.library.is_empty() { .Some(s.cfg.library.clone()) } else { .None }
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Choose family photo folder"),
+                prompt: .Some("Open Library"),
+                directory: start_dir,
+                can_choose_files: false,
+                can_choose_directories: true,
+                allows_multiple: false,
+            }
+            match try ui.desktop.open_files(opts) {
+                .Ok(.Some(paths)) => {
+                    if !paths.is_empty() {
+                        let chosen = ff.core.resolve_clean_path(paths[0].trim())
+                        if !chosen.is_empty() {
+                            let data_dir = std.path.join(chosen, ".family-faces")
+                            let updates: Map<str, std.json.Value> = Map.new()
+                            updates.insert("library", .Str { value: chosen.clone() })
+                            let _ = (try ff.core.save_settings_updates(s.cfg.config_path, updates)).is_ok()
+                            s.cfg.library = chosen.clone()
+                            s.cfg.data = data_dir
+                            s.cfg.configured = true
+                            s.cfg.legacy = false
+                            s.cfg.album_name = ff.core.path_basename(chosen)
+                            s.textures.clear()
+                            s.selected_faces.clear()
+                            s.viewer.open = false
+                            reload_library_state(mut s)
+                            set_toast(mut s, "Opened library: ${s.cfg.album_name}", false, false)
+                        }
+                    }
+                },
+                .Ok(.None) => {},
+                .Err(e) => set_toast(mut s, "Could not open folder picker: $e", true, false),
+            }
         },
 
         // Overlays & Global Actions

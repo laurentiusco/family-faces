@@ -109,7 +109,7 @@ test "tree nearby visibility and generation expansion parity" {
 }
 
 test "viewer nobody else keeps named faces and supports undo redo" {
-    provide { std.sys.Host, ff.ort.OrtEngine.Mock } {
+    provide { std.sys.Host, ff.ort.OrtEngine.Mock, ui.desktop.Host.Memory } {
         let tmp = std.r#test.TempDir.with_prefix("ff-ui-viewer-")?
         defer { let _ = (try tmp.close()).is_ok() }
         let cfg = seed_ui_test_library(tmp.path())?
@@ -141,7 +141,7 @@ test "viewer nobody else keeps named faces and supports undo redo" {
 }
 
 test "headless UI renders all 19 routes and overlays cleanly" {
-    provide { std.sys.Host, ff.ort.OrtEngine.Mock } {
+    provide { std.sys.Host, ff.ort.OrtEngine.Mock, ui.desktop.Host.Memory } {
         let tmp = std.r#test.TempDir.with_prefix("ff-ui-render-")?
         defer { let _ = (try tmp.close()).is_ok() }
         let cfg = seed_ui_test_library(tmp.path())?
@@ -192,5 +192,44 @@ test "headless UI renders all 19 routes and overlays cleanly" {
         scene.invalidate()
         let _ = scene.step_with(s, mut shell, text) { st, mut v => draw_app(st, mut v) }
         assert s.dark_mode
+    }
+}
+
+test "native folder picker switches library and persists config" {
+    provide { std.sys.Host, ff.ort.OrtEngine.Mock, ui.desktop.Host.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("ff-ui-picker-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lib_dir = std.path.join(tmp.path(), "My Album")
+        std.sys.Fs.make_dir_all(lib_dir)?
+        let seeded = seed_ui_test_library(lib_dir)?
+
+        let cfg = ff.core.AppConfig {
+            app_dir: tmp.path(),
+            config_path: std.path.join(tmp.path(), "config.json"),
+            library: "",
+            data: std.path.join(tmp.path(), ".family-faces"),
+            configured: false,
+            legacy: false,
+            album_name: "",
+            home_person: "",
+            models_dir: seeded.models_dir,
+            fs_connection_script: "",
+            fs_upload_script: "",
+            fs_enabled: false,
+            rotate_skip: [],
+        }
+
+        let s = init_app_state(cfg)
+        assert !s.cfg.configured
+        let cmds = ui.Cmds<Msg>.new()
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([lib_dir.clone()]))
+        update_app(mut s, .ChooseLibraryFolder, mut cmds)
+
+        assert s.cfg.configured
+        assert s.cfg.album_name == "My Album"
+        assert s.photos.len() == 2
+        assert s.faces.len() == 4
+        let saved = ff.core.load_settings(s.cfg.config_path)
+        assert !saved.library.is_empty()
     }
 }

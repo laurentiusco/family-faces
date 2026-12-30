@@ -1,13 +1,15 @@
 <div align="center">
 
+<img src="Support/icon.png" width="128" height="128" alt="Family Faces app icon" />
+
 # Family Faces
 
-**A 4.5 MB native family photo organizer, face matcher, and genealogy workbench written in [Blood](https://github.com/anomalyco/blood).**
+**A 3.1 MB native family photo organizer, face matcher, and genealogy workbench written in [Blood](https://github.com/anomalyco/blood).**
 
 Point it at a folder of family photos to group faces, name everyone with full undo history, build a family tree, and date unlabeled prints.<br />
 Everything runs locally on your machine. No cloud upload, no Python runtime, no local web server.
 
-[Why Family Faces](#why-family-faces) · [What it does](#what-it-does) · [Built with Blood](#built-with-blood) · [Matching accuracy](#matching-accuracy) · [System requirements](#system-requirements) · [Install](#install) · [CLI](#cli)
+[Download v0.1.0 (macOS 15+, Apple silicon)](https://github.com/laurentiusco/family-faces/releases/latest) · [Why Family Faces](#why-family-faces) · [What it does](#what-it-does) · [Built with Blood](#built-with-blood) · [System requirements](#system-requirements) · [Install](#install) · [CLI](#cli)
 
 </div>
 
@@ -15,7 +17,7 @@ Everything runs locally on your machine. No cloud upload, no Python runtime, no 
 
 Boxes of scanned family photos break regular photo apps. Consumer libraries want your family's faces on a cloud server, re-organize your folders into opaque databases, and still cannot tell you who a 1954 print might be based on your family tree. Genealogy sites hold the tree and birth years, yet make tagging hundreds of shoebox scans painful.
 
-Family Faces works directly against a plain folder of photos on disk. Your originals stay untouched, and everything the app learns (detected faces, names, clusters, tree links, thumbnails, and edit history) lives inside `<library>/.family-faces` as plain JSON and NumPy `.npy` files. The entire desktop app and CLI compile to one 4.5 MB native executable.
+Family Faces works directly against a plain folder of photos on disk. Your originals stay untouched, and everything the app learns (detected faces, names, clusters, tree links, thumbnails, and edit history) lives inside `<library>/.family-faces` as plain JSON and NumPy `.npy` files. The entire signed `Family Faces.app` bundle, icon included, is 3.1 MB (2.8 MB arm64 binary).
 
 ## Why Family Faces
 
@@ -28,7 +30,7 @@ Family Faces works directly against a plain folder of photos on disk. Your origi
 | Built-in family tree with GEDCOM 5.5.1 export | Yes | No | No | Yes |
 | Dates undated scans from ages, captions, and print color | Yes | No | No | No |
 | Age-window face similarity and generational portraits | Yes | No | No | No |
-| Native executable footprint | **4.5 MB** | System app | Web / cloud | Web / cloud |
+| Native app bundle size | **3.1 MB** (2.8 MB binary) | System app | Web / cloud | Web / cloud |
 
 ## What it does
 
@@ -43,7 +45,7 @@ Family Faces works directly against a plain folder of photos on disk. Your origi
 
 Family Faces is written in [Blood](https://github.com/anomalyco/blood) (`0.0.27`), a compiled systems language with explicit ownership, effect tracking, and C FFI, paired with a native desktop interface on Blood's `pkg/ui`.
 
-- **Single 4.5 MB native binary.** Ahead-of-time native code with no Python interpreter, no bundled browser, and no localhost HTTP server. Opening a library starts a native GPU-backed desktop window directly from the binary.
+- **Single 2.8 MB native binary (3.1 MB `.app` bundle).** Ahead-of-time native code built with `--opt z --lto full` and `strip`, with no Python interpreter, no bundled browser, and no localhost HTTP server. Opening the app starts a native GPU-backed desktop window directly from the binary.
 - **Explicit capability boundaries.** Filesystem I/O (`std.sys.Fs`), ONNX inference (`ff.ort.OrtEngine`), subprocess tools (`std.sys.Process`), and windowing (`ui.WindowHost`) sit behind typed Blood service boundaries. Core storage, clustering, Bayesian dating, FamilySearch scoping, and headless rendering of all 19 UI routes run in `blood test` without opening a window or loading ONNX weights.
 - **Direct C FFI to ONNX Runtime.** A 480-line C shim (`pkg/ff.ort/csrc/ort_shim.c`) dynamically loads `libonnxruntime` with CoreML execution provider support and CPU fallback. Everything else runs in pure Blood: NumPy `.npy` v1/v2 I/O, EXIF and XMP region parsing, Umeyama and LMedS face alignment, `O(N^2)` nearest-neighbor-chain UPGMA clustering, 2D UMAP projection, Bowyer-Watson Delaunay morphing, and CIELAB compositing.
 - **Light Table desktop UI.** Built directly on `pkg/ui` following [`DESIGN.md`](DESIGN.md), with Light and Dark modes, a `⌘K` command palette, a Photo Viewer with left-to-right face naming and "Nobody else", a canvas-drawn 2D face map, an interactive family tree, and lazy bounded GPU texture uploads.
@@ -72,7 +74,7 @@ To enable 50/50 ArcFace + AdaFace matching, place `adaface_ir101_webface12m.onnx
 | Operating system | macOS 15+ (Apple silicon) or Linux (`x86-64-v3` / `arm64`, glibc 2.27+) | macOS 15+ on Apple silicon (CoreML acceleration for ONNX models) |
 | CPU | Apple silicon (`arm64`), `x86-64-v3` (AVX2), or Linux `arm64` (Armv8.2 dotprod; set `BLOOD_CPU=generic` for older arm64) | Apple M1 or newer |
 | Memory (RAM) | 4 GB (browsing, naming, clustering small libraries) | 8 GB+ (running ONNX face models and clustering 10,000+ photos) |
-| Disk space | ~5 MB for the binary + ~20 KB per detected face in `<library>/.family-faces/` | 1.5 GB free if installing all optional ONNX model weights |
+| Disk space | ~3.1 MB for `Family Faces.app` + ~20 KB per detected face in `<library>/.family-faces/` | 1.5 GB free if installing all optional ONNX model weights |
 | Build toolchain | [Blood](https://github.com/anomalyco/blood) `0.0.27` and Clang 16+ (or Xcode Command Line Tools on macOS) | Blood `0.0.27` |
 | Windows | Windows 10/11 (`x86-64-v3`, experimental in Blood `0.x`; needs Clang 16+, `lld-link`, MSVC Build Tools, Windows SDK) | macOS or Linux |
 
@@ -93,18 +95,33 @@ You do not need ONNX Runtime or any extra CLI tools to build, test, or browse an
 
 ## Install
 
+### Download a release (macOS 15+, Apple silicon)
+
+1. Download `Family-Faces-v0.1.0-macos-arm64.zip` from [GitHub Releases](https://github.com/laurentiusco/family-faces/releases/latest).
+2. Unzip and move `Family Faces.app` to `~/Applications` or `/Applications`.
+3. Open `Family Faces.app` and click **Choose photo folder...** to pick your family photo folder.
+
+### Build from source
+
+Install Clang 16+ (or Xcode Command Line Tools on macOS) and [Blood 0.0.27](https://github.com/anomalyco/blood), then build:
+
 ```bash
 git clone https://github.com/laurentiusco/family-faces.git
 cd family-faces
-blood build ff.app.main -o family-faces
+./build.sh
+open "build/Family Faces.app"
+```
+
+`./build.sh` compiles with `--release --opt z --lto full`, strips symbols, packs `Support/AppIcon.icns` and binary `Info.plist`, and signs `build/Family Faces.app` with your Developer ID certificate (or ad-hoc if none is installed). Pass `--install` to copy the app into `~/Applications`, or `--notarize <PROFILE>` to notarize and staple a release zip.
+
+For Linux or CLI-only builds:
+
+```bash
+blood build ff.app.main --release --opt z --lto full -o family-faces
 ./family-faces --library ~/Pictures/Family
 ```
 
-On first start, if `clusters.json` does not exist yet and ONNX Runtime is available, Family Faces scans your album, groups faces, builds the 2D face map, and opens the desktop window. Your library path is saved in `~/.config/family-faces/config.json`, so subsequent runs only need:
-
-```bash
-./family-faces
-```
+On first start, if `clusters.json` does not exist yet and ONNX Runtime is available, Family Faces scans your album, groups faces, builds the 2D face map, and opens the desktop window. Your library path is saved in `~/.config/family-faces/config.json`, so subsequent runs only need `./family-faces` (or opening `Family Faces.app`).
 
 Pass `--no-scan` to open the desktop app immediately without scanning, or `--data /path/to/data` to keep `.family-faces` outside your photo folder.
 
@@ -193,7 +210,7 @@ Run checks, linter, tests, and release build:
 ```bash
 blood check --all-errors
 blood lint
-blood test        # 35 tests across ff.core, ff.fs, ff.ml, ff.ort, ff.ui (headless), and ff.app
+blood test        # 36 tests across ff.core, ff.fs, ff.ml, ff.ort, ff.ui (headless + folder picker), and ff.app
 blood build ff.app.main -o family-faces
 ```
 

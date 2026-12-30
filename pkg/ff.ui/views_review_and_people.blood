@@ -14,6 +14,17 @@ pub fn draw_home(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let pbtn = style_btn_primary(mut v, p)
     let btn = style_btn(mut v, p)
 
+    if !s.cfg.configured || s.cfg.library.is_empty() {
+        v.col("home-onboard", ui.Box { w: .Fill, gap: 12.0, style: card_st, pad: ui.Insets.xy(24.0, 24.0) }) { mut v =>
+            v.text("ho-t", "Choose your family photo folder", display_st)
+            v.text("ho-s", "Pick a folder of photos on your Mac. Your originals are never moved or edited; faces, names, and your family tree stay inside <folder>/.family-faces.", body_st)
+            v.row("ho-acts", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
+                v.button_styled("ho-pick", "Choose photo folder…", pbtn, .ChooseLibraryFolder)
+            }
+        }
+        return
+    }
+
     let total = s.home.album_total_faces
     let named = s.home.album_named_faces
     let pct = if total > 0 { ((named.to_f64() / total.to_f64()) * 100.0 + 0.5).to_i64() } else { 0 }
