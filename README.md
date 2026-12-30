@@ -24,7 +24,7 @@ server, and your photos and names never leave your machine.
 
 ## Requirements
 
-- [Blood](https://github.com/anomalyco/blood) `0.0.26` and Clang 16+
+- [Blood](https://github.com/anomalyco/blood) `0.0.27` and Clang 16+
 - Optional for live face ML inference: ONNX Runtime shared library (`brew install onnxruntime`, or
   point `$ONNXRUNTIME_LIB` at `libonnxruntime.dylib` / `.so`) and ONNX models in
   `~/.insightface/models/` (or `$FAMILY_FACES_MODELS_DIR`):
