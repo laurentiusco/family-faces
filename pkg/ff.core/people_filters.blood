@@ -1,0 +1,112 @@
+namespace ff.core
+
+// Photo source counts and BFS family relationship distances for People filters
+// (parity with `people_filters.py`).
+
+@derive(Copy, Eq, Show)
+pub struct PersonPhotoCounts {
+    pub total: u64 = 0
+    pub album: u64 = 0
+    pub familysearch: u64 = 0
+}
+
+pub struct RelationsResult {
+    pub root: str
+    pub partners: bool
+    pub distances: Map<str, u64>
+}
+
+/// Count unique total, album, and FamilySearch photos per person.
+pub fn photo_counts(person_photos: Map<str, Vec<str>>, photos: [PhotoRecord]) -> Map<str, PersonPhotoCounts> {
+    let sources: Map<str, bool> = Map.new()
+    for p in photos {
+        sources.insert(p.path.clone(), p.is_familysearch())
+    }
+    let out: Map<str, PersonPhotoCounts> = Map.new()
+    for name in person_photos.keys_view() {
+        if person_photos.get_view(name) is .Some(paths) {
+            let unique: Set<str> = Set.new()
+            for path in paths {
+                unique.insert(path.clone())
+            }
+            let fs: u64 = 0
+            for path in unique.items_view() {
+                if sources.get_cloned(path) ?? false {
+                    fs += 1
+                }
+            }
+            let total = unique.len()
+            out.insert(name.clone(), PersonPhotoCounts {
+                total,
+                album: total - fs,
+                familysearch: fs,
+            })
+        }
+    }
+    out
+}
+
+/// Return the unique tree person matching `root_id`, else `""`.
+pub fn default_root(doc: TreeDoc, identities: PeopleDoc, root_id: str) -> str {
+    if root_id.is_empty() { return "" }
+    let matches: Vec<str> = []
+    for name in identities.entries.keys_view() {
+        if identities.entries.get_view(name) is .Some(info) {
+            if info.familysearch_id == root_id && doc.people.contains(name) {
+                matches.push(name.clone())
+            }
+        }
+    }
+    if matches.len() == 1 { matches[0].clone() } else { "" }
+}
+
+/// Shortest undirected family link distance from `root` in `TreeDoc` (BFS).
+pub fn relations(doc: TreeDoc, root: str, partners: bool) -> RelationsResult fails { Error } {
+    if !doc.people.contains(root) {
+        fail .Invalid { message: "Choose a person from the family tree." }
+    }
+    let adj: Map<str, Vec<str>> = Map.new()
+    for edge in doc.parents {
+        let a = edge.0
+        let b = edge.1
+        if a == b || !doc.people.contains(a) || !doc.people.contains(b) { continue }
+        let la = adj.get_cloned(a) ?? []
+        la.push(b.clone())
+        adj.insert(a.clone(), move la)
+        let lb = adj.get_cloned(b) ?? []
+        lb.push(a.clone())
+        adj.insert(b.clone(), move lb)
+    }
+    if partners {
+        for edge in doc.partners {
+            let a = edge.0
+            let b = edge.1
+            if a == b || !doc.people.contains(a) || !doc.people.contains(b) { continue }
+            let la = adj.get_cloned(a) ?? []
+            la.push(b.clone())
+            adj.insert(a.clone(), move la)
+            let lb = adj.get_cloned(b) ?? []
+            lb.push(a.clone())
+            adj.insert(b.clone(), move lb)
+        }
+    }
+
+    let distances: Map<str, u64> = Map.new()
+    distances.insert(root.clone(), 0)
+    let queue: Vec<str> = [root.clone()]
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head].clone()
+        head += 1
+        let d = distances.get_cloned(cur) ?? 0
+        if adj.get_view(cur) is .Some(neighbors) {
+            for nb in neighbors {
+                if !distances.contains(nb) {
+                    distances.insert(nb.clone(), d + 1)
+                    queue.push(nb.clone())
+                }
+            }
+        }
+    }
+    RelationsResult { root: root.clone(), partners, distances }
+}

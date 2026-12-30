@@ -1,0 +1,455 @@
+namespace ff.fs
+
+// Pure mapper from explicit FamilySearch Memory tags to people and clear face boxes.
+// Never uses face recognition; never overwrites existing manual or `_ignore` face labels
+// (parity with `familysearch_tags.py`).
+
+pub struct MemoryTagRegion {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub struct MemoryPersonTag {
+    pub memory_person_id: str = ""
+    pub person_id: str = ""
+    pub name: str = ""
+    pub source_url: str = ""
+    pub regions: Vec<MemoryTagRegion> = []
+}
+
+pub struct MemoryTagPayload {
+    pub memory_id: str
+    pub read_at: str = ""
+    pub people: Vec<MemoryPersonTag> = []
+}
+
+pub struct NewTagPerson {
+    pub name: str
+    pub person_id: Option<str>
+}
+
+pub struct ManualFaceConflict {
+    pub face: i64
+    pub existing: str
+    pub tagged: str
+    pub photo: str
+}
+
+pub struct TagMapReport {
+    pub new_people: Vec<NewTagPerson> = []
+    pub new_face_labels: Vec<i64> = []
+    pub manual_face_conflicts: Vec<ManualFaceConflict> = []
+    pub ambiguous_identities: u64 = 0
+    pub ambiguous_faces: u64 = 0
+    pub unlinked_tags: u64 = 0
+}
+
+pub struct TagMapResult {
+    pub photos: Vec<ff.core.PhotoRecord>
+    pub identities: ff.core.PeopleDoc
+    pub labels: ff.core.LabelsDoc
+    pub report: TagMapReport
+}
+
+/// Check if a tag name looks like a real full person name (parity with `familysearch_tags.full_name`).
+pub fn is_full_person_name(s: str) -> bool {
+    let clean = ff.core.collapse_ws(s)
+    if clean.is_empty() { return false }
+    if clean.contains("?") || clean.contains("&") || clean.contains(";") || clean.contains("/") {
+        return false
+    }
+    let words: Vec<str> = []
+    for w in clean.split(" ") {
+        if !w.is_empty() { words.push(ff.core.ascii_lower(w)) }
+    }
+    if words.len() < 2 { return false }
+    let first = words[0]
+    let bad_first: [str; 12] = [
+        "unknown", "unidentified", "living", "person", "someone",
+        "mom", "dad", "grandma", "grandpa", "mother", "father", "aunt",
+    ]
+    for b in bad_first { if first == b { return false } }
+    if first == "uncle" { return false }
+
+    let bad_any: [str; 9] = ["or", "and", "unknown", "unidentified", "family", "children", "cousins", "possibly", "maybe"]
+    for w in words {
+        for b in bad_any {
+            if w == b { return false }
+        }
+    }
+    true
+}
+
+/// Validate tag regions: finite, in `[0, 1.000001]`, positive area, and `width * height <= 0.5`.
+pub fn specific_regions(regions: [MemoryTagRegion]) -> Vec<[f64; 4]> {
+    let out: Vec<[f64; 4]> = []
+    for r in regions {
+        if !std.f64.is_finite(r.x) || !std.f64.is_finite(r.y)
+            || !std.f64.is_finite(r.width) || !std.f64.is_finite(r.height) {
+            continue
+        }
+        if r.x < 0.0 || r.y < 0.0 || r.width <= 0.0 || r.height <= 0.0 { continue }
+        if r.x + r.width > 1.000001 || r.y + r.height > 1.000001 { continue }
+        if r.width * r.height > 0.5 { continue }
+        out.push([r.x, r.y, r.x + r.width, r.y + r.height])
+    }
+    out
+}
+
+/// Match a fractional tag box `[x1, y1, x2, y2]` to a unique clear face in `photo_faces`.
+pub fn region_face(box_reg: [f64; 4], photo_faces: [ff.core.FaceRecord], width: u32, height: u32) -> Option<i64> {
+    if width == 0u32 || height == 0u32 { return .None }
+    let wf = width.to_f64()
+    let hf = height.to_f64()
+    let enclosed: Vec<i64> = []
+    let candidates: Vec<i64> = []
+
+    for f in photo_faces {
+        if f.img_w > 0 && std.i64.abs(f.img_w - width.to_i64()) > 2 { continue }
+        let fx1 = f.bbox[0] / wf
+        let fy1 = f.bbox[1] / hf
+        let fx2 = f.bbox[2] / wf
+        let fy2 = f.bbox[3] / hf
+        let fw = fx2 - fx1
+        let fh = fy2 - fy1
+        if fw <= 0.0 || fh <= 0.0 { continue }
+        let farea = fw * fh
+        let rarea = (box_reg[2] - box_reg[0]) * (box_reg[3] - box_reg[1])
+
+        let ix1 = std.num.max(fx1, box_reg[0])
+        let iy1 = std.num.max(fy1, box_reg[1])
+        let ix2 = std.num.min(fx2, box_reg[2])
+        let iy2 = std.num.min(fy2, box_reg[3])
+        if ix2 <= ix1 || iy2 <= iy1 { continue }
+        let inter = (ix2 - ix1) * (iy2 - iy1)
+        let union = farea + rarea - inter
+        let coverage = inter / farea
+        let iou = if union > 0.0 { inter / union } else { 0.0 }
+        if coverage >= 0.5 { enclosed.push(f.id) }
+        if coverage >= 0.7 && iou >= 0.25 { candidates.push(f.id) }
+    }
+
+    if candidates.len() == 1 && enclosed.len() == 1 {
+        .Some(candidates[0])
+    } else {
+        .None
+    }
+}
+
+priv fn alloc_unique_name(base: str, pid: str, used: Set<str>) -> str {
+    if !used.contains(base) && base != "_ignore" {
+        return base.clone()
+    }
+    let with_pid = if !pid.is_empty() { "$base ($pid)" } else { base.clone() }
+    if !used.contains(with_pid) && with_pid != "_ignore" {
+        return with_pid
+    }
+    loop (n: u64 = 2) {
+        let cand = "$with_pid $n"
+        if !used.contains(cand) && cand != "_ignore" { break cand }
+        continue(n + 1)
+    }
+}
+
+priv fn resolve_or_create_person(
+    tag: MemoryPersonTag,
+    mut identities: ff.core.PeopleDoc,
+    mut known_names: Set<str>,
+    mut report: TagMapReport,
+) -> Option<str> {
+    let raw_pid = ff.core.ascii_upper(tag.person_id.trim())
+    if !raw_pid.is_empty() && !ff.core.is_valid_fs_pid(raw_pid) {
+        return .None
+    }
+    let tname = ff.core.collapse_ws(tag.name)
+    let tkey = ff.core.norm_key(tname)
+
+    let resolved_opt: Option<str> = if !raw_pid.is_empty() {
+        let pid_owners: Vec<str> = []
+        for owner in identities.entries.keys_view() {
+            if identities.entries.get_view(owner) is .Some(info) {
+                if ff.core.ascii_upper(info.familysearch_id.trim()) == raw_pid {
+                    pid_owners.push(owner.clone())
+                }
+            }
+        }
+        if pid_owners.len() == 1 {
+            .Some(pid_owners[0].clone())
+        } else if pid_owners.len() > 1 {
+            let disamb: Vec<str> = []
+            if !tkey.is_empty() {
+                for o in pid_owners {
+                    let matched = ff.core.norm_key(o) == tkey
+                    if !matched {
+                        if identities.entries.get_view(o) is .Some(info) {
+                            for a in info.aliases {
+                                if ff.core.norm_key(a) == tkey { matched = true }
+                            }
+                        }
+                    }
+                    if matched { disamb.push(o.clone()) }
+                }
+            }
+            if disamb.len() == 1 {
+                .Some(disamb[0].clone())
+            } else {
+                report.ambiguous_identities += 1
+                .None
+            }
+        } else {
+            // pid_owners == 0: check unique match in known_names without an existing familysearch_id
+            let matches: Vec<str> = []
+            if !tkey.is_empty() && is_full_person_name(tname) {
+                for kn in known_names.items_view() {
+                    let has_pid = if identities.entries.get_view(kn) is .Some(info) {
+                        !info.familysearch_id.trim().is_empty()
+                    } else { false }
+                    if has_pid { continue }
+                    let ok = ff.core.norm_key(kn) == tkey
+                    if !ok {
+                        if identities.entries.get_view(kn) is .Some(info) {
+                            for a in info.aliases {
+                                if ff.core.norm_key(a) == tkey { ok = true }
+                            }
+                        }
+                    }
+                    if ok { matches.push(kn.clone()) }
+                }
+            }
+            if matches.len() == 1 {
+                let owner = matches[0].clone()
+                let info = identities.entries.get_cloned(owner) ?? ff.core.PersonIdentity {}
+                info.familysearch_id = raw_pid.clone()
+                identities.entries.insert(owner.clone(), move info)
+                .Some(owner)
+            } else {
+                let base = if !tname.is_empty() { tname.clone() } else { "FamilySearch person $raw_pid" }
+                let used: Set<str> = known_names.clone()
+                for k in identities.entries.keys_view() { used.insert(k.clone()) }
+                let created = alloc_unique_name(base, raw_pid, used)
+                let info = ff.core.PersonIdentity {
+                    familysearch_id: raw_pid.clone(),
+                    fs_name: tname.clone(),
+                    fs_source_url: tag.source_url.clone(),
+                    fs_match_reason: "Explicit FamilySearch Memory tag",
+                }
+                identities.entries.insert(created.clone(), move info)
+                known_names.insert(created.clone())
+                report.new_people.push(NewTagPerson { name: created.clone(), person_id: .Some(raw_pid.clone()) })
+                .Some(created)
+            }
+        }
+    } else {
+        // No person_id: match known_names (if full_name) + identities aliases by key
+        let matches: Set<str> = Set.new()
+        if !tkey.is_empty() {
+            if is_full_person_name(tname) {
+                for kn in known_names.items_view() {
+                    if ff.core.norm_key(kn) == tkey { matches.insert(kn.clone()) }
+                }
+            }
+            for owner in identities.entries.keys_view() {
+                if ff.core.norm_key(owner) == tkey { matches.insert(owner.clone()) }
+                if identities.entries.get_view(owner) is .Some(info) {
+                    for a in info.aliases {
+                        if ff.core.norm_key(a) == tkey { matches.insert(owner.clone()) }
+                    }
+                }
+            }
+        }
+        if matches.len() == 1 {
+            let out = ""
+            for m in matches.items_view() { out = m.clone() }
+            .Some(out)
+        } else if matches.len() == 0 && is_full_person_name(tname) {
+            let used: Set<str> = known_names.clone()
+            for k in identities.entries.keys_view() { used.insert(k.clone()) }
+            let created = alloc_unique_name(tname.clone(), "", used)
+            identities.entries.insert(created.clone(), ff.core.PersonIdentity {
+                familysearch_tag_name: tname.clone(),
+                source: "Unlinked FamilySearch Memory tag",
+            })
+            known_names.insert(created.clone())
+            report.new_people.push(NewTagPerson { name: created.clone(), person_id: .None })
+            .Some(created)
+        } else {
+            report.unlinked_tags += 1
+            .None
+        }
+    }
+
+    if resolved_opt is .Some(owner) {
+        if !tkey.is_empty() && tkey != ff.core.norm_key(owner) {
+            let info = identities.entries.get_cloned(owner) ?? ff.core.PersonIdentity {}
+            let exists = false
+            for a in info.aliases {
+                if ff.core.norm_key(a) == tkey { exists = true }
+            }
+            if !exists {
+                info.aliases.push(move tname)
+                identities.entries.insert(owner.clone(), move info)
+            }
+        }
+        return .Some(owner)
+    }
+    .None
+}
+
+/// Pure non-mutating mapper from FamilySearch Memory tag payloads onto photos, identities, and face labels.
+pub fn map_memories(
+    photos_in: [ff.core.PhotoRecord],
+    identities_in: ff.core.PeopleDoc,
+    labels_in: ff.core.LabelsDoc,
+    faces: [ff.core.FaceRecord],
+    memories: [MemoryTagPayload],
+    dimensions: Map<str, (u32, u32)>,
+    known_in: [str],
+) -> TagMapResult {
+    let photos: Vec<ff.core.PhotoRecord> = []
+    for p in photos_in { photos.push(p.clone()) }
+    let identities = identities_in.clone()
+    let labels = labels_in.clone()
+    let known: Set<str> = Set.new()
+    for k in known_in { known.insert(k.clone()) }
+    for k in identities.entries.keys_view() { known.insert(k.clone()) }
+    for k in labels.names.keys_view() {
+        if labels.names.get_view(k) is .Some(nm) {
+            let s = nm.to_owned()
+            if !s.is_empty() && s != "_ignore" { known.insert(move s) }
+        }
+    }
+
+    let faces_by_photo: Map<str, Vec<ff.core.FaceRecord>> = Map.new()
+    for f in faces {
+        let v = faces_by_photo.get_cloned(f.photo) ?? []
+        v.push(f.clone())
+        faces_by_photo.insert(f.photo.clone(), move v)
+    }
+
+    let mem_by_id: Map<str, MemoryTagPayload> = Map.new()
+    for m in memories {
+        mem_by_id.insert(m.memory_id.clone(), m.clone())
+    }
+
+    let report = TagMapReport {}
+
+    for pi in 0..photos.len() {
+        let mid = photos[pi].memory_id.clone()
+        if mid.is_empty() { continue }
+        let .Some(payload) = mem_by_id.get_cloned(mid) else { continue }
+
+        let pfaces = faces_by_photo.get_cloned(photos[pi].path) ?? []
+        let dim_opt = dimensions.get_cloned(photos[pi].path)
+
+        // Track face -> proposed (name, memory_person_id, person_id)
+        let proposals: Map<i64, Vec<(str, str, str)>> = Map.new()
+
+        for mtag in payload.people {
+            let .Some(owner) = resolve_or_create_person(mtag.clone(), mut identities, mut known, mut report) else {
+                continue
+            }
+            let pid = ff.core.ascii_upper(mtag.person_id.trim())
+            let regs = specific_regions(mtag.regions.view_of())
+            let matched_faces: Vec<i64> = []
+            if dim_opt is .Some(dims) {
+                for reg in regs {
+                    if region_face(reg, pfaces.view_of(), dims.0, dims.1) is .Some(fid) {
+                        if !matched_faces.contains(fid) { matched_faces.push(fid) }
+                        let list = proposals.get_cloned(fid) ?? []
+                        list.push((owner.clone(), mtag.memory_person_id.clone(), pid.clone()))
+                        proposals.insert(fid, move list)
+                    }
+                }
+            }
+
+            // Upsert tag in photo.tags
+            let upsert_idx: Option<u64> = .None
+            for ti in 0..photos[pi].tags.len() {
+                let et = photos[pi].tags[ti]
+                if !mtag.memory_person_id.is_empty() && et.memory_person_id == mtag.memory_person_id {
+                    upsert_idx = .Some(ti)
+                    break
+                }
+            }
+            if upsert_idx.is_none() && !pid.is_empty() {
+                for ti in 0..photos[pi].tags.len() {
+                    let et = photos[pi].tags[ti]
+                    if ff.core.ascii_upper(et.familysearch_id.trim()) == pid
+                        && et.memory_person_id.is_empty() && et.face.is_none() {
+                        upsert_idx = .Some(ti)
+                        break
+                    }
+                }
+            }
+
+            let tag_rec = if upsert_idx is .Some(idx) {
+                photos[pi].tags[idx].clone()
+            } else {
+                ff.core.PhotoTag { memory_id: mid.clone() }
+            }
+            if !mtag.name.trim().is_empty() { tag_rec.name = mtag.name.trim() }
+            tag_rec.resolved = owner.clone()
+            if !pid.is_empty() { tag_rec.familysearch_id = pid.clone() }
+            if !mtag.memory_person_id.is_empty() { tag_rec.memory_person_id = mtag.memory_person_id.clone() }
+            if !mtag.source_url.is_empty() { tag_rec.source_url = mtag.source_url.clone() }
+            if !matched_faces.is_empty() {
+                tag_rec.faces = matched_faces.clone()
+                if tag_rec.face.is_none() && matched_faces.len() == 1 {
+                    tag_rec.face = .Some(matched_faces[0])
+                }
+            }
+            if !tag_rec.has_box && regs.len() == 1 {
+                tag_rec.has_box = true
+                tag_rec.box_coords = regs[0]
+                tag_rec.box_units = "fraction"
+            }
+
+            if upsert_idx is .Some(idx) {
+                photos[pi].tags[idx] = move tag_rec
+            } else {
+                photos[pi].tags.push(move tag_rec)
+            }
+        }
+
+        // Apply unambiguous face proposals without overwriting existing manual/_ignore labels
+        let prop_fids: Vec<i64> = []
+        for fid in proposals.keys_view() { prop_fids.push(fid) }
+        prop_fids.sort()
+        for fid in prop_fids {
+            let .Some(plist) = proposals.get_view(fid) else { continue }
+            let distinct: Set<str> = Set.new()
+            for p in plist { distinct.insert(p.0.clone()) }
+            if distinct.len() != 1 {
+                report.ambiguous_faces += 1
+                continue
+            }
+            let proposed = plist[0].0.clone()
+            let fk = "$fid"
+            if labels.names.get_cloned(fk) is .Some(existing) {
+                if existing != proposed {
+                    report.manual_face_conflicts.push(ManualFaceConflict {
+                        face: fid,
+                        existing,
+                        tagged: proposed,
+                        photo: photos[pi].path.clone(),
+                    })
+                }
+            } else {
+                labels.names.insert(fk.clone(), proposed)
+                labels.sources.insert(fk.clone(), "FamilySearch tag")
+                let meta_s = "{\"memory_id\":\"${mid}\",\"memory_person_id\":\"${plist[0].1}\",\"person_id\":\"${plist[0].2}\",\"read_at\":\"${payload.read_at}\"}"
+                if (try std.json.Value.parse(meta_s)).ok() is .Some(mv) {
+                    labels.fs_tags.insert(fk, move mv)
+                }
+                report.new_face_labels.push(fid)
+            }
+        }
+
+        photos[pi].fs_tags_read_at = payload.read_at.clone()
+        photos[pi].fs_tag_count = .Some(payload.people.len().to_i64())
+    }
+
+    TagMapResult { photos, identities, labels, report }
+}

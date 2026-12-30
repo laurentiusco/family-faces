@@ -1,0 +1,241 @@
+namespace ff.ui
+
+// "Light table" native visual system matching `DESIGN.md` and `web/90-theme.css`
+// with automatic/toggleable Light and Dark color palettes.
+
+@derive(Copy, std.Eq)
+pub struct Palette {
+    pub dark: bool
+    pub paper: ui.Color
+    pub card: ui.Color
+    pub ink: ui.Color
+    pub muted: ui.Color
+    pub line: ui.Color
+    pub field_line: ui.Color
+    pub accent: ui.Color
+    pub accent_ink: ui.Color
+    pub accent_soft: ui.Color
+    pub stamp: ui.Color
+    pub stamp_text: ui.Color
+    pub chip: ui.Color
+    pub warn: ui.Color
+    pub warn_text: ui.Color
+    pub danger: ui.Color
+    pub danger_soft: ui.Color
+    pub photo_outline: ui.Color
+    pub scrim: ui.Color
+}
+
+pub fn light_palette() -> Palette {
+    Palette {
+        dark: false,
+        paper: ui.Color.from_rgb(0xF7F6F3u32, 1.0),
+        card: ui.Color.from_rgb(0xFFFFFFu32, 1.0),
+        ink: ui.Color.from_rgb(0x1C1B19u32, 1.0),
+        muted: ui.Color.from_rgb(0x6B6862u32, 1.0),
+        line: ui.Color.from_rgb(0xE7E5E0u32, 1.0),
+        field_line: ui.Color.from_rgb(0xD9D6CFu32, 1.0),
+        accent: ui.Color.from_rgb(0x2B44B8u32, 1.0),
+        accent_ink: ui.Color.from_rgb(0xFFFFFFu32, 1.0),
+        accent_soft: ui.Color.from_rgb(0xEEF1FBu32, 1.0),
+        stamp: ui.Color.from_rgb(0xE0703Au32, 1.0),
+        stamp_text: ui.Color.from_rgb(0x9C4417u32, 1.0),
+        chip: ui.Color.from_rgb(0xF1EFEAu32, 1.0),
+        warn: ui.Color.from_rgb(0xD97706u32, 1.0),
+        warn_text: ui.Color.from_rgb(0xA14A0Bu32, 1.0),
+        danger: ui.Color.from_rgb(0xD4342Cu32, 1.0),
+        danger_soft: ui.Color.from_rgb(0xFDECEBu32, 1.0),
+        photo_outline: ui.Color.srgb(0u8, 0u8, 0u8, 0.10),
+        scrim: ui.Color.srgb(20u8, 19u8, 17u8, 0.52),
+    }
+}
+
+pub fn dark_palette() -> Palette {
+    Palette {
+        dark: true,
+        paper: ui.Color.from_rgb(0x141311u32, 1.0),
+        card: ui.Color.from_rgb(0x1C1B19u32, 1.0),
+        ink: ui.Color.from_rgb(0xEDEBE6u32, 1.0),
+        muted: ui.Color.from_rgb(0xA29E95u32, 1.0),
+        line: ui.Color.from_rgb(0x2E2C28u32, 1.0),
+        field_line: ui.Color.from_rgb(0x45423Cu32, 1.0),
+        accent: ui.Color.from_rgb(0x93A4F2u32, 1.0),
+        accent_ink: ui.Color.from_rgb(0x141311u32, 1.0),
+        accent_soft: ui.Color.from_rgb(0x232845u32, 1.0),
+        stamp: ui.Color.from_rgb(0xF08A57u32, 1.0),
+        stamp_text: ui.Color.from_rgb(0xF08A57u32, 1.0),
+        chip: ui.Color.from_rgb(0x26241Fu32, 1.0),
+        warn: ui.Color.from_rgb(0xF0A640u32, 1.0),
+        warn_text: ui.Color.from_rgb(0xF0A640u32, 1.0),
+        danger: ui.Color.from_rgb(0xF07167u32, 1.0),
+        danger_soft: ui.Color.from_rgb(0x3B1D1Bu32, 1.0),
+        photo_outline: ui.Color.srgb(255u8, 255u8, 255u8, 0.12),
+        scrim: ui.Color.srgb(0u8, 0u8, 0u8, 0.65),
+    }
+}
+
+pub fn palette_for(dark: bool) -> Palette {
+    if dark { dark_palette() } else { light_palette() }
+}
+
+// Typography tokens matching DESIGN.md
+pub fn font_display() -> ui.Font { ui.Font.sized(24.0, ui.FACE_SEMIBOLD) }
+pub fn font_headline() -> ui.Font { ui.Font.sized(21.0, ui.FACE_SEMIBOLD) }
+pub fn font_title() -> ui.Font { ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }
+pub fn font_body() -> ui.Font { ui.Font.sized(13.5, ui.FACE_REGULAR) }
+pub fn font_label() -> ui.Font { ui.Font.sized(13.0, ui.FACE_MEDIUM) }
+pub fn font_meta() -> ui.Font { ui.Font { size_pt: 12.0, face: ui.FACE_TABULAR_MONO, explicit_face: true, tabular_digits: true } }
+pub fn font_score() -> ui.Font { ui.Font { size_pt: 18.0, face: ui.FACE_TABULAR_MONO, explicit_face: true, tabular_digits: true } }
+pub fn font_nav_label() -> ui.Font { ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD, explicit_face: true, letter_spacing: 0.7 } }
+
+// Common interned styles
+pub fn style_text(mut v: ui.View<Msg>, color: ui.Color, font: ui.Font) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font })
+}
+
+pub fn style_card(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.card),
+        border: .Some(p.line),
+        border_w: 1.0,
+        radius: 14.0,
+        pad: ui.Insets.xy(18.0, 16.0),
+    })
+}
+
+pub fn style_subcard(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.paper),
+        border: .Some(p.line),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(12.0),
+    })
+}
+
+pub fn style_btn(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.card),
+        hover_bg: .Some(p.chip),
+        pressed_bg: .Some(p.accent_soft),
+        border: .Some(p.line),
+        hover_border: .Some(p.accent),
+        border_w: 1.0,
+        color: .Some(p.ink),
+        font: font_label(),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 8.0),
+    })
+}
+
+pub fn style_btn_primary(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    let hover = ui.Color.mix_srgb(p.ink, p.accent, 0.35)
+    v.style(ui.Style {
+        bg: .Some(p.ink),
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(p.accent),
+        color: .Some(p.card),
+        font: font_label(),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 8.0),
+    })
+}
+
+pub fn style_btn_danger(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.card),
+        hover_bg: .Some(p.danger_soft),
+        border: .Some(p.line),
+        hover_border: .Some(p.danger),
+        border_w: 1.0,
+        color: .Some(p.danger),
+        font: font_label(),
+        corners: .Capsule,
+        pad: ui.Insets.xy(14.0, 8.0),
+    })
+}
+
+pub fn style_chip(mut v: ui.View<Msg>, p: Palette, active: bool) -> ui.StyleId {
+    if active {
+        v.style(ui.Style {
+            bg: .Some(p.accent_soft),
+            hover_bg: .Some(p.accent_soft),
+            border: .Some(p.accent),
+            border_w: 1.0,
+            color: .Some(p.accent),
+            font: font_label(),
+            corners: .Capsule,
+            pad: ui.Insets.xy(11.0, 5.0),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.chip),
+            hover_bg: .Some(p.accent_soft),
+            border: .Some(p.line),
+            hover_border: .Some(p.accent),
+            border_w: 1.0,
+            color: .Some(p.ink),
+            font: font_label(),
+            corners: .Capsule,
+            pad: ui.Insets.xy(11.0, 5.0),
+        })
+    }
+}
+
+pub fn style_field(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.card),
+        border: .Some(p.field_line),
+        hover_border: .Some(p.accent),
+        pressed_border: .Some(p.accent),
+        border_w: 1.0,
+        color: .Some(p.ink),
+        font: font_body(),
+        radius: 10.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+}
+
+pub fn style_nav_item(mut v: ui.View<Msg>, p: Palette, active: bool) -> ui.StyleId {
+    if active {
+        v.style(ui.Style {
+            bg: .Some(p.card),
+            border: .Some(p.line),
+            border_w: 1.0,
+            color: .Some(p.ink),
+            font: font_label(),
+            radius: 9.0,
+            pad: ui.Insets.xy(10.0, 8.0),
+        })
+    } else {
+        v.style(ui.Style {
+            hover_bg: .Some(p.chip),
+            color: .Some(p.muted),
+            font: font_label(),
+            radius: 9.0,
+            pad: ui.Insets.xy(10.0, 8.0),
+        })
+    }
+}
+
+pub fn style_tab(mut v: ui.View<Msg>, p: Palette, active: bool) -> ui.StyleId {
+    if active {
+        v.style(ui.Style {
+            bg: .Some(p.card),
+            border: .Some(p.line),
+            border_w: 1.0,
+            color: .Some(p.ink),
+            font: font_label(),
+            corners: .Capsule,
+            pad: ui.Insets.xy(12.0, 6.0),
+        })
+    } else {
+        v.style(ui.Style {
+            hover_bg: .Some(p.chip),
+            color: .Some(p.muted),
+            font: font_label(),
+            corners: .Capsule,
+            pad: ui.Insets.xy(12.0, 6.0),
+        })
+    }
+}

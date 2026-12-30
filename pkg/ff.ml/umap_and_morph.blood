@@ -1,0 +1,633 @@
+namespace ff.ml
+
+// Pure-Blood UMAP 2D layout (`map.py`), Bowyer-Watson Delaunay triangulation + piecewise-affine
+// face morphing + CIELAB temporal stabilization (`morph.py`), CIELAB portrait composites &
+// age bands (`portraits.py`), and multi-generation family composites & branches (`family.py`).
+
+// ============================================================================
+// 1. Pure-Blood UMAP 2D Projection & 48x48 Sprite Atlas (`map.py`)
+// ============================================================================
+
+@overflow(wrap)
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x = state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    state = x
+    x
+}
+
+priv fn rand_f64(mut rng: u64) -> f64 {
+    let r = xorshift64(mut rng) >> 11
+    r.to_f64() / 9007199254740992.0
+}
+
+/// Pure-Blood UMAP 2D cosine projection (`n_neighbors=15`, `min_dist=0.15`, `seed=7`),
+/// aspect-preserving normalized into `[0, 1] x [0, 1]` rounded to 4 decimals.
+pub fn umap_project_2d(emb: ff.core.Float32Matrix, n_neighbors_in: u64, epochs_in: u64, seed: u64) -> Vec<[f64; 2]> {
+    let n = emb.rows
+    if n == 0 { return [] }
+    if n == 1 { return [[0.5, 0.5]] }
+    if n == 2 { return [[0.0, 0.5], [1.0, 0.5]] }
+
+    let k = std.num.min(std.num.max(2, n_neighbors_in), n - 1)
+    let cols = emb.cols
+
+    // Precompute normalized vectors
+    let unit = Vec.with_capacity<f64>(n * cols)
+    for i in 0..n {
+        let row = emb.row_view(i)
+        let norm = l2_norm_f32(row)
+        let inv = if norm > 1e-12 { 1.0 / norm } else { 0.0 }
+        for c in 0..cols { unit.push(row[c].to_f64() * inv) }
+    }
+
+    // 1. Exact k-NN cosine graph + smooth k-NN sigma binary search (McInnes et al. 2018)
+    let target_sum = std.f64.ln(k.to_f64()) / std.f64.ln(2.0)
+    let edges_u: Vec<u64> = []
+    let edges_v: Vec<u64> = []
+    let edges_w: Vec<f64> = []
+    let edge_map: Map<u64, u64> = Map.new()
+
+    for i in 0..n {
+        let bi = i * cols
+        let dists: Vec<(f64, u64)> = []
+        for j in 0..n {
+            if j == i { continue }
+            let bj = j * cols
+            let dot = 0.0
+            for c in 0..cols { dot += unit[bi + c] * unit[bj + c] }
+            let d = std.num.max(0.0, 1.0 - dot)
+            dists.push((d, j))
+        }
+        dists.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+        let rho = dists[0].0
+
+        // Binary search sigma so sum_j exp(-max(0, d_j - rho) / sigma) == log2(k)
+        let lo: f64 = 1e-5
+        let hi: f64 = 1000.0
+        let sigma: f64 = 1.0
+        for _ in 0..32 {
+            sigma = 0.5 * (lo + hi)
+            let s = 0.0
+            for m in 0..k {
+                let dm = std.num.max(0.0, dists[m].0 - rho)
+                s += std.f64.exp(-dm / sigma)
+            }
+            if s > target_sum { hi = sigma } else { lo = sigma }
+        }
+
+        for m in 0..k {
+            let nb = dists[m].1
+            let dm = std.num.max(0.0, dists[m].0 - rho)
+            let w = if dm <= 0.0 { 1.0 } else { std.f64.exp(-dm / sigma) }
+            let (u, v) = if i < nb { (i, nb) } else { (nb, i) }
+            let key = u * n + v
+            if edge_map.get_cloned(key) is .Some(eidx) {
+                // Fuzzy set union: w_ab + w_ba - w_ab * w_ba
+                let old = edges_w[eidx]
+                edges_w[eidx] = old + w - old * w
+            } else {
+                edge_map.insert(key, edges_u.len())
+                edges_u.push(u)
+                edges_v.push(v)
+                edges_w.push(w)
+            }
+        }
+    }
+
+    // 2. Deterministic initialization using top-2 random-projection coordinates (smooth starting layout)
+    let rng: u64 = if seed == 0 { 7 } else { seed }
+    let pos_x = Vec.with_capacity<f64>(n)
+    let pos_y = Vec.with_capacity<f64>(n)
+    let proj_x = Vec.with_capacity<f64>(cols)
+    let proj_y = Vec.with_capacity<f64>(cols)
+    for _ in 0..cols {
+        proj_x.push(rand_f64(mut rng) * 2.0 - 1.0)
+        proj_y.push(rand_f64(mut rng) * 2.0 - 1.0)
+    }
+    for i in 0..n {
+        let bi = i * cols
+        let px = 0.0; let py = 0.0
+        for c in 0..cols {
+            px += unit[bi + c] * proj_x[c]
+            py += unit[bi + c] * proj_y[c]
+        }
+        pos_x.push(px * 5.0)
+        pos_y.push(py * 5.0)
+    }
+
+    // 3. UMAP SGD optimization (`a = 1.44, b = 0.90` for `min_dist = 0.15, spread = 1.0`)
+    let a_param = 1.44
+    let b_param = 0.90
+    let epochs = if epochs_in == 0 { if n <= 200 { 250 } else { 150 } } else { epochs_in }
+    let n_neg: u64 = 5
+
+    for ep in 0..epochs {
+        let alpha = 1.0 - ep.to_f64() / epochs.to_f64()
+        for ei in 0..edges_u.len() {
+            let w = edges_w[ei]
+            if w < 1e-4 { continue }
+            let u = edges_u[ei]
+            let v = edges_v[ei]
+            let dx = pos_x[u] - pos_x[v]
+            let dy = pos_y[u] - pos_y[v]
+            let dist2 = dx * dx + dy * dy
+            // Attractive gradient
+            let grad_coeff = if dist2 > 1e-8 {
+                let db = std.f64.exp(b_param * std.f64.ln(dist2))
+                -2.0 * a_param * b_param * (db / dist2) / (1.0 + a_param * db)
+            } else { 0.0 }
+            let gx = std.num.clamp(grad_coeff * dx, -4.0, 4.0) * alpha * w
+            let gy = std.num.clamp(grad_coeff * dy, -4.0, 4.0) * alpha * w
+            pos_x[u] += gx; pos_y[u] += gy
+            pos_x[v] -= gx; pos_y[v] -= gy
+
+            // Negative-sampling repulsive updates
+            for _ in 0..n_neg {
+                let neg = xorshift64(mut rng) % n
+                if neg == u { continue }
+                let rdx = pos_x[u] - pos_x[neg]
+                let rdy = pos_y[u] - pos_y[neg]
+                let r2 = rdx * rdx + rdy * rdy
+                let rep = if r2 > 1e-6 {
+                    let db = std.f64.exp(b_param * std.f64.ln(r2))
+                    2.0 * b_param / ((0.001 + r2) * (1.0 + a_param * db))
+                } else { 4.0 }
+                pos_x[u] += std.num.clamp(rep * rdx, -4.0, 4.0) * alpha * w
+                pos_y[u] += std.num.clamp(rep * rdy, -4.0, 4.0) * alpha * w
+            }
+        }
+    }
+
+    // Aspect-preserving normalization into [0, 1] x [0, 1]
+    let min_x = pos_x[0]; let max_x = pos_x[0]
+    let min_y = pos_y[0]; let max_y = pos_y[0]
+    for i in 1..n {
+        if pos_x[i] < min_x { min_x = pos_x[i] }
+        if pos_x[i] > max_x { max_x = pos_x[i] }
+        if pos_y[i] < min_y { min_y = pos_y[i] }
+        if pos_y[i] > max_y { max_y = pos_y[i] }
+    }
+    let span = std.num.max(max_x - min_x, max_y - min_y)
+    let inv = if span > 1e-9 { 1.0 / span } else { 0.0 }
+    let out = Vec.with_capacity<[f64; 2]>(n)
+    for i in 0..n {
+        out.push([
+            ff.core.round_dec((pos_x[i] - min_x) * inv, 4),
+            ff.core.round_dec((pos_y[i] - min_y) * inv, 4),
+        ])
+    }
+    out
+}
+
+/// Build `data/map.json` and `data/atlas.jpg` (48x48 tiles, JPEG Q82; parity with `map.py`).
+pub fn build_face_map_and_atlas(
+    data_dir: str,
+    emb: ff.core.Float32Matrix,
+) -> ff.core.MapDoc needs { std.sys.Fs } fails { ff.core.Error } {
+    let xy = umap_project_2d(emb.clone(), 15, 150, 7)
+    let n = emb.rows
+    let tile: u64 = 48
+    let cols: u64 = if n == 0 { 1 } else { std.f64.ceil(std.f64.sqrt(n.to_f64())).to_u64() }
+    let rows: u64 = if n == 0 { 1 } else { (n + cols - 1) / cols }
+
+    let atlas_w = cols * tile
+    let atlas_h = rows * tile
+    let pixels = Vec.filled<u8>(atlas_w * atlas_h * 4, 0u8)
+    for i in 0..(atlas_w * atlas_h) { pixels[i * 4 + 3] = 255u8 }
+
+    let thumbs_dir = std.path.join(data_dir, "thumbs")
+    for fid in 0..n {
+        let tpath = std.path.join(thumbs_dir, "$fid.jpg")
+        let raw = std.sys.Fs.read(tpath) catch { std.sys.IoError { .. } => continue }
+        let .Some(img) = (try ff.core.decode_upright_image(raw)).ok() else { continue }
+        let .Some(small) = (try image.resample(img, 48u32, 48u32, .Box)).ok() else { continue }
+        let r = fid / cols
+        let c = fid % cols
+        let ox = c * tile
+        let oy = r * tile
+        for ty in 0..tile {
+            for tx in 0..tile {
+                let si = (ty * tile + tx) * 4
+                let di = ((oy + ty) * atlas_w + (ox + tx)) * 4
+                pixels[di] = small.pixels[si]
+                pixels[di + 1] = small.pixels[si + 1]
+                pixels[di + 2] = small.pixels[si + 2]
+                pixels[di + 3] = 255u8
+            }
+        }
+    }
+
+    let atlas_img = image.Image { w: atlas_w.to_u32(), h: atlas_h.to_u32(), pixels: move pixels }
+    let jpg = image.jpeg_encode_420(atlas_img, 82u32) catch { e => fail ff.core.img_err(e) }
+    std.sys.Fs.write_atomic(std.path.join(data_dir, "atlas.jpg"), jpg) catch { e => fail ff.core.io_err(e) }
+
+    // Write data/map.json
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"xy\":[")
+    for i in 0..xy.len() {
+        if i > 0 { buf.push_byte(',') }
+        buf.push_byte('[')
+        ff.core.push_f64(mut buf, xy[i][0])
+        buf.push_byte(',')
+        ff.core.push_f64(mut buf, xy[i][1])
+        buf.push_byte(']')
+    }
+    buf.push_str("],\"tile\":48,\"cols\":")
+    buf.push_u64(cols)
+    buf.push_byte('}')
+    std.sys.Fs.write_atomic(std.path.join(data_dir, "map.json"), buf.view_of()) catch { e => fail ff.core.io_err(e) }
+    ff.core.MapDoc { xy, tile: 48, cols: cols.to_i64() }
+}
+
+// ============================================================================
+// 2. Bowyer-Watson 2D Delaunay Triangulation & Piecewise-Affine Morph (`morph.py`)
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Tri {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+priv fn in_circumcircle(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let ax = a[0] - p[0]; let ay = a[1] - p[1]
+    let bx = b[0] - p[0]; let by = b[1] - p[1]
+    let cx = c[0] - p[0]; let cy = c[1] - p[1]
+    let orient = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    let det = (ax * ax + ay * ay) * (bx * cy - cx * by)
+        - (bx * bx + by * by) * (ax * cy - cx * ay)
+        + (cx * cx + cy * cy) * (ax * by - bx * ay)
+    if orient >= 0.0 { det > 1e-9 } else { det < -1e-9 }
+}
+
+/// Pure-Blood Bowyer-Watson 2D Delaunay triangulation returning triangle index triples.
+pub fn delaunay_2d(points_in: [[f64; 2]]) -> Vec<Tri> {
+    let n = points_in.len()
+    if n < 3 { return [] }
+
+    let min_x = points_in[0][0]; let max_x = points_in[0][0]
+    let min_y = points_in[0][1]; let max_y = points_in[0][1]
+    for p in points_in {
+        if p[0] < min_x { min_x = p[0] }
+        if p[0] > max_x { max_x = p[0] }
+        if p[1] < min_y { min_y = p[1] }
+        if p[1] > max_y { max_y = p[1] }
+    }
+    let delta = std.num.max(max_x - min_x, max_y - min_y) * 10.0 + 100.0
+    let mid_x = 0.5 * (min_x + max_x)
+    let mid_y = 0.5 * (min_y + max_y)
+
+    let pts = Vec.with_capacity<[f64; 2]>(n + 3)
+    for p in points_in { pts.push(p) }
+    pts.push([mid_x - 2.0 * delta, mid_y - delta])
+    pts.push([mid_x, mid_y + 2.0 * delta])
+    pts.push([mid_x + 2.0 * delta, mid_y - delta])
+
+    let tris: Vec<Tri> = [Tri { a: n, b: n + 1, c: n + 2 }]
+
+    for pi in 0..n {
+        let p = pts[pi]
+        let bad: Vec<Tri> = []
+        let good: Vec<Tri> = []
+        for t in tris {
+            if in_circumcircle(p, pts[t.a], pts[t.b], pts[t.c]) {
+                bad.push(t)
+            } else {
+                good.push(t)
+            }
+        }
+        // Boundary edges of polygonal hole (edges appearing only once among bad triangles)
+        let edge_counts: Map<u64, (u64, u64, u64)> = Map.new()
+        let stride = n + 4
+        for t in bad {
+            let es: [(u64, u64); 3] = [(t.a, t.b), (t.b, t.c), (t.c, t.a)]
+            for e in es {
+                let (u, v) = if e.0 < e.1 { (e.0, e.1) } else { (e.1, e.0) }
+                let k = u * stride + v
+                let prev = edge_counts.get_cloned(k) ?? (e.0, e.1, 0)
+                edge_counts.insert(k, (prev.0, prev.1, prev.2 + 1))
+            }
+        }
+        for k in edge_counts.keys_view() {
+            if edge_counts.get_cloned(k) is .Some(ec) {
+                if ec.2 == 1 {
+                    good.push(Tri { a: ec.0, b: ec.1, c: pi })
+                }
+            }
+        }
+        tris = good
+    }
+
+    let final_tris: Vec<Tri> = []
+    for t in tris {
+        if t.a < n && t.b < n && t.c < n {
+            final_tris.push(t)
+        }
+    }
+    final_tris
+}
+
+/// Morph easing curve (`0.7*u + 0.3*(3*u^2 - 2*u^3)`, parity with `morph.py`).
+pub fn morph_ease(u: f64) -> f64 {
+    let c = std.num.clamp(u, 0.0, 1.0)
+    0.7 * c + 0.3 * (3.0 * c * c - 2.0 * c * c * c)
+}
+
+/// Piecewise-affine mesh warp from `src_pts` to `dst_pts` over Delaunay `tris`.
+pub fn warp_mesh_rgba(
+    src_img: image.Image,
+    src_pts: [[f64; 2]],
+    dst_pts: [[f64; 2]],
+    tris: [Tri],
+    out_w: u32,
+    out_h: u32,
+) -> image.Image {
+    let w = out_w.to_u64()
+    let h = out_h.to_u64()
+    let out = Vec.filled<u8>(w * h * 4, 0u8)
+    for i in 0..(w * h) { out[i * 4 + 3] = 255u8 }
+
+    for t in tris {
+        let d0 = dst_pts[t.a]; let d1 = dst_pts[t.b]; let d2 = dst_pts[t.c]
+        let s0 = src_pts[t.a]; let s1 = src_pts[t.b]; let s2 = src_pts[t.c]
+        let .Some(inv_m) = affine_from_3_points([d0, d1, d2], [s0, s1, s2]) else { continue }
+
+        let min_x = std.num.clamp(std.f64.floor(std.num.min(d0[0], std.num.min(d1[0], d2[0]))).to_i64(), 0, (w - 1).to_i64()).to_u64()
+        let max_x = std.num.clamp(std.f64.ceil(std.num.max(d0[0], std.num.max(d1[0], d2[0]))).to_i64(), 0, (w - 1).to_i64()).to_u64()
+        let min_y = std.num.clamp(std.f64.floor(std.num.min(d0[1], std.num.min(d1[1], d2[1]))).to_i64(), 0, (h - 1).to_i64()).to_u64()
+        let max_y = std.num.clamp(std.f64.ceil(std.num.max(d0[1], std.num.max(d1[1], d2[1]))).to_i64(), 0, (h - 1).to_i64()).to_u64()
+
+        let denom = (d1[1] - d2[1]) * (d0[0] - d2[0]) + (d2[0] - d1[0]) * (d0[1] - d2[1])
+        if std.f64.abs(denom) < 1e-9 { continue }
+        let inv_d = 1.0 / denom
+
+        for y in min_y..=max_y {
+            let py = y.to_f64()
+            for x in min_x..=max_x {
+                let px = x.to_f64()
+                let w0 = ((d1[1] - d2[1]) * (px - d2[0]) + (d2[0] - d1[0]) * (py - d2[1])) * inv_d
+                let w1 = ((d2[1] - d0[1]) * (px - d2[0]) + (d0[0] - d2[0]) * (py - d2[1])) * inv_d
+                let w2 = 1.0 - w0 - w1
+                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                    let (sx, sy) = inv_m.apply(px, py)
+                    let c = sample_bilinear_rgba(src_img, sx, sy, true)
+                    let off = (y * w + x) * 4
+                    out[off] = c[0]
+                    out[off + 1] = c[1]
+                    out[off + 2] = c[2]
+                    out[off + 3] = 255u8
+                }
+            }
+        }
+    }
+    image.Image { w: out_w, h: out_h, pixels: move out }
+}
+
+/// Cross-fade two warped frames at blend weight `t in [0, 1]`.
+pub fn blend_rgba(a: image.Image, b: image.Image, t: f64) -> image.Image {
+    let n = std.num.min(a.pixels.len(), b.pixels.len())
+    let out = Vec.with_capacity<u8>(n)
+    let w0 = 1.0 - t
+    for i in 0..n {
+        let v = a.pixels[i].to_f64() * w0 + b.pixels[i].to_f64() * t
+        out.push(std.num.clamp(std.f64.round(v), 0.0, 255.0).to_u8())
+    }
+    image.Image { w: a.w, h: a.h, pixels: move out }
+}
+
+/// Append the 8 fixed boundary points of a `512x640` canvas to 106 landmarks -> 114-point mesh.
+pub fn morph_mesh_points(landmarks106: [[f64; 2]]) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    for p in landmarks106 { out.push(p) }
+    out.push([0.0, 0.0]); out.push([256.0, 0.0]); out.push([511.0, 0.0]); out.push([511.0, 320.0])
+    out.push([511.0, 639.0]); out.push([256.0, 639.0]); out.push([0.0, 639.0]); out.push([0.0, 320.0])
+    out
+}
+
+// ============================================================================
+// 3. Portrait Composites, Age Bands & Multi-Generation Family Tree (`portraits.py`, `family.py`)
+// ============================================================================
+
+pub struct AgeBand {
+    pub id: str
+    pub label: str
+    pub lo: f64
+    pub hi: f64
+}
+
+pub fn portrait_age_bands() -> Vec<AgeBand> {
+    [
+        AgeBand { id: "0-3", label: "Baby & toddler", lo: 0.0, hi: 3.0 },
+        AgeBand { id: "4-8", label: "4–8", lo: 4.0, hi: 8.0 },
+        AgeBand { id: "9-13", label: "9–13", lo: 9.0, hi: 13.0 },
+        AgeBand { id: "14-19", label: "Teens", lo: 14.0, hi: 19.0 },
+        AgeBand { id: "20-29", label: "20s", lo: 20.0, hi: 29.0 },
+        AgeBand { id: "30-39", label: "30s", lo: 30.0, hi: 39.0 },
+        AgeBand { id: "40-49", label: "40s", lo: 40.0, hi: 49.0 },
+        AgeBand { id: "50-59", label: "50s", lo: 50.0, hi: 59.0 },
+        AgeBand { id: "60-69", label: "60s", lo: 60.0, hi: 69.0 },
+        AgeBand { id: "70+", label: "70+", lo: 70.0, hi: 200.0 },
+    ]
+}
+
+pub fn band_of_age(age: f64) -> Option<AgeBand> {
+    for b in portrait_age_bands() {
+        if age < b.hi + 1.0 { return .Some(b.clone()) }
+    }
+    .None
+}
+
+/// Normalize one `256x320` aligned portrait in CIELAB using central ROI `[90:260, 60:196]`
+/// (`L' = clip((L - mean)/std * 17 + 58, 0, 100)`), returning float RGB `[0, 1]`.
+pub fn normalize_portrait_rgb(img: image.Image) -> Vec<f64> {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let npix = w * h
+    let lab_l = Vec.with_capacity<f64>(npix)
+    let lab_a = Vec.with_capacity<f64>(npix)
+    let lab_b = Vec.with_capacity<f64>(npix)
+
+    let roi_sum = 0.0
+    let roi_sq = 0.0
+    let roi_cnt: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 4
+            let (l, a, b) = srgb_to_lab(
+                img.pixels[off].to_f64() / 255.0,
+                img.pixels[off + 1].to_f64() / 255.0,
+                img.pixels[off + 2].to_f64() / 255.0,
+            )
+            lab_l.push(l); lab_a.push(a); lab_b.push(b)
+            if y >= 90 && y < 260 && x >= 60 && x < 196 {
+                roi_sum += l; roi_sq += l * l; roi_cnt += 1
+            }
+        }
+    }
+    let mean = if roi_cnt > 0 { roi_sum / roi_cnt.to_f64() } else { 58.0 }
+    let var = if roi_cnt > 0 { std.num.max(0.0, roi_sq / roi_cnt.to_f64() - mean * mean) } else { 289.0 }
+    let std_v = std.f64.sqrt(var) + 1e-6
+
+    let out = Vec.with_capacity<f64>(npix * 3)
+    for i in 0..npix {
+        let nl = std.num.clamp((lab_l[i] - mean) / std_v * 17.0 + 58.0, 0.0, 100.0)
+        let (r, g, b) = lab_to_srgb(nl, lab_a[i], lab_b[i])
+        out.push(r); out.push(g); out.push(b)
+    }
+    out
+}
+
+/// Finish an averaged float `[0, 1]` RGB portrait (`256x320`): CIELAB `[1%, 99.5%]` ROI `[60:290, 30:226]`
+/// contrast stretch into `[4, 96]` + `1.35x` chroma boost -> RGBA8 image (parity with `portraits._finish`).
+pub fn finish_composite_rgb(rgb: [f64], w: u32, h: u32) -> image.Image {
+    let wu = w.to_u64(); let hu = h.to_u64()
+    let npix = wu * hu
+    let lab_l = Vec.with_capacity<f64>(npix)
+    let lab_a = Vec.with_capacity<f64>(npix)
+    let lab_b = Vec.with_capacity<f64>(npix)
+    let roi_l: Vec<f64> = []
+
+    for y in 0..hu {
+        for x in 0..wu {
+            let i = (y * wu + x) * 3
+            let (l, a, b) = srgb_to_lab(rgb[i], rgb[i + 1], rgb[i + 2])
+            lab_l.push(l); lab_a.push(a); lab_b.push(b)
+            if y >= 60 && y < 290 && x >= 30 && x < 226 {
+                roi_l.push(l)
+            }
+        }
+    }
+    let (lo, hi): (f64, f64) = if roi_l.is_empty() {
+        (0.0, 100.0)
+    } else {
+        roi_l.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let i_lo = (roi_l.len().to_f64() * 0.01).to_u64()
+        let i_hi = std.num.min(roi_l.len() - 1, (roi_l.len().to_f64() * 0.995).to_u64())
+        (roi_l[i_lo], roi_l[i_hi])
+    }
+    let denom = std.num.max(hi - lo, 1e-6)
+
+    let pixels = Vec.with_capacity<u8>(npix * 4)
+    for i in 0..npix {
+        let nl = std.num.clamp((lab_l[i] - lo) / denom * 92.0 + 4.0, 0.0, 100.0)
+        let (r, g, b) = lab_to_srgb(nl, lab_a[i] * 1.35, lab_b[i] * 1.35)
+        pixels.push(std.num.clamp(std.f64.round(r * 255.0), 0.0, 255.0).to_u8())
+        pixels.push(std.num.clamp(std.f64.round(g * 255.0), 0.0, 255.0).to_u8())
+        pixels.push(std.num.clamp(std.f64.round(b * 255.0), 0.0, 255.0).to_u8())
+        pixels.push(255u8)
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+/// Average multiple aligned `256x320` portraits into one finished composite image.
+pub fn build_composite_image(portraits: [image.Image]) -> Option<image.Image> {
+    if portraits.is_empty() { return .None }
+    let w = portraits[0].w
+    let h = portraits[0].h
+    let n3 = w.to_u64() * h.to_u64() * 3
+    let acc = Vec.filled<f64>(n3, 0.0)
+    let count: u64 = 0
+    for img in portraits {
+        if img.w != w || img.h != h { continue }
+        let norm = normalize_portrait_rgb(img)
+        for i in 0..n3 { acc[i] += norm[i] }
+        count += 1
+    }
+    if count == 0 { return .None }
+    let inv = 1.0 / count.to_f64()
+    for i in 0..n3 { acc[i] *= inv }
+    .Some(finish_composite_rgb(acc.view_of(), w, h))
+}
+
+pub struct GenerationLevel {
+    pub offset: i64     // negative = ancestors, 0 = self, positive = descendants
+    pub label: str
+    pub members: Vec<str>
+}
+
+pub fn generation_label(offset: i64) -> str {
+    if offset == 0 { return "Self" }
+    if offset == -1 { return "Parents" }
+    if offset == 1 { return "Children" }
+    if offset == -2 { return "Grandparents" }
+    if offset == 2 { return "Grandchildren" }
+    if offset == -3 { return "Great-grandparents" }
+    if offset == 3 { return "Great-grandchildren" }
+    if offset < -3 { return "${(-offset) - 2}× great-grandparents" }
+    "${offset - 2}× great-grandchildren"
+}
+
+/// BFS generational levels up to 8 generations up and down from `person` (parity with `family.levels`).
+pub fn family_generation_levels(tree: ff.core.TreeDoc, person: str) -> Vec<GenerationLevel> {
+    if !tree.people.contains(person) { return [] }
+    let parents_of: Map<str, Vec<str>> = Map.new()
+    let children_of: Map<str, Vec<str>> = Map.new()
+    for e in tree.parents {
+        let pl = parents_of.get_cloned(e.1) ?? []
+        if !pl.contains(e.0) { pl.push(e.0.clone()) }
+        parents_of.insert(e.1.clone(), move pl)
+        let cl = children_of.get_cloned(e.0) ?? []
+        if !cl.contains(e.1) { cl.push(e.1.clone()) }
+        children_of.insert(e.0.clone(), move cl)
+    }
+
+    let levels: Vec<GenerationLevel> = []
+
+    // Ancestors (offset -1..-8)
+    let up_cur: Vec<str> = [person.clone()]
+    let up_seen: Set<str> = Set.new()
+    up_seen.insert(person.clone())
+    let anc_levels: Vec<GenerationLevel> = []
+    for step in 1..=8 {
+        let next: Vec<str> = []
+        for cur in up_cur {
+            if parents_of.get_view(cur) is .Some(ps) {
+                for p in ps {
+                    if !up_seen.contains(p) {
+                        up_seen.insert(p.clone())
+                        next.push(p.clone())
+                    }
+                }
+            }
+        }
+        if next.is_empty() { break }
+        next.sort()
+        let off = -(step.to_i64())
+        anc_levels.push(GenerationLevel { offset: off, label: generation_label(off), members: next.clone() })
+        up_cur = next
+    }
+    let ai = anc_levels.len()
+    while ai > 0 {
+        ai -= 1
+        levels.push(anc_levels[ai].clone())
+    }
+    levels.push(GenerationLevel { offset: 0, label: "Self", members: [person.clone()] })
+
+    // Descendants (offset +1..+8)
+    let dn_cur: Vec<str> = [person.clone()]
+    let dn_seen: Set<str> = Set.new()
+    dn_seen.insert(person.clone())
+    for step in 1..=8 {
+        let next: Vec<str> = []
+        for cur in dn_cur {
+            if children_of.get_view(cur) is .Some(cs) {
+                for c in cs {
+                    if !dn_seen.contains(c) {
+                        dn_seen.insert(c.clone())
+                        next.push(c.clone())
+                    }
+                }
+            }
+        }
+        if next.is_empty() { break }
+        next.sort()
+        let off = step.to_i64()
+        levels.push(GenerationLevel { offset: off, label: generation_label(off), members: next.clone() })
+        dn_cur = next
+    }
+    levels
+}

@@ -1,0 +1,318 @@
+namespace ff.fs
+
+// Limit source references by tree relationships without changing saved identities
+// (parity with `familysearch_scope.py`).
+
+pub struct MatchingConfig {
+    pub branch: str = "all"
+    pub root_id: str = ""
+    pub mother_id: str = ""
+    pub parent_id: str = ""
+    pub father_id: str = ""
+}
+
+pub struct MatchingScope {
+    pub branch: str
+    pub root_name: str = ""
+    pub parent_name: str = ""
+    pub scoped: bool = false
+    pub names: Option<Set<str>> = .None
+    pub aliases: Set<str> = Set.new()
+    pub source_paths: Set<str> = Set.new()
+    pub allowed_paths: Set<str> = Set.new()
+}
+
+pub fn is_valid_branch(b: str) -> bool {
+    b == "maternal" || b == "paternal" || b == "all" || b == "none"
+}
+
+pub fn parse_matching_config(text: str) -> MatchingConfig fails { ff.core.Error } {
+    let v = std.json.Value.parse(text) catch { e => fail ff.core.json_err(e) }
+    let branch = ff.core.json_str_or(v, "branch", "all")
+    MatchingConfig {
+        branch,
+        root_id: ff.core.json_str_or(v, "root_id", ""),
+        mother_id: ff.core.json_str_or(v, "mother_id", ""),
+        parent_id: ff.core.json_str_or(v, "parent_id", ""),
+        father_id: ff.core.json_str_or(v, "father_id", ""),
+    }
+}
+
+pub fn load_matching_config(data_dir: str) -> Option<MatchingConfig> needs { std.sys.Fs } {
+    let path = std.path.join(data_dir, "familysearch-matching.json")
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    (try parse_matching_config(text)).ok()
+}
+
+priv fn bfs_walk(starts: [str], adj: Map<str, Vec<str>>) -> Set<str> {
+    let seen: Set<str> = Set.new()
+    let q: Vec<str> = []
+    for s in starts {
+        if !seen.contains(s) {
+            seen.insert(s.clone())
+            q.push(s.clone())
+        }
+    }
+    let head: u64 = 0
+    while head < q.len() {
+        let cur = q[head].clone()
+        head += 1
+        if adj.get_view(cur) is .Some(nbs) {
+            for nb in nbs {
+                if !seen.contains(nb) {
+                    seen.insert(nb.clone())
+                    q.push(nb.clone())
+                }
+            }
+        }
+    }
+    seen
+}
+
+priv fn find_unique_tree_person(doc: ff.core.TreeDoc, identities: ff.core.PeopleDoc, pid: str, label: str) -> str fails { ff.core.Error } {
+    let up = ff.core.ascii_upper(pid.trim())
+    if up.is_empty() {
+        fail .Invalid { message: "Missing $label FamilySearch ID." }
+    }
+    let matches: Vec<str> = []
+    for name in identities.entries.keys_view() {
+        if identities.entries.get_view(name) is .Some(info) {
+            if ff.core.ascii_upper(info.familysearch_id.trim()) == up && doc.people.contains(name) {
+                matches.push(name.clone())
+            }
+        }
+    }
+    if matches.len() != 1 {
+        fail .Invalid { message: "Expected unique tree person for $label ($up), found ${matches.len()}." }
+    }
+    matches[0].clone()
+}
+
+/// Build a `MatchingScope` from photos, identities, tree, and branch config.
+pub fn build_scope(
+    photos: [ff.core.PhotoRecord],
+    identities: ff.core.PeopleDoc,
+    doc: ff.core.TreeDoc,
+    config_opt: Option<MatchingConfig>,
+) -> MatchingScope fails { ff.core.Error } {
+    let source_paths: Set<str> = Set.new()
+    for p in photos {
+        if p.source == "FamilySearch" {
+            source_paths.insert(p.path.clone())
+        }
+    }
+
+    let .Some(cfg) = config_opt else {
+        return MatchingScope {
+            branch: "all",
+            scoped: false,
+            names: .None,
+            source_paths: source_paths.clone(),
+            allowed_paths: source_paths,
+        }
+    }
+    if !is_valid_branch(cfg.branch) {
+        fail .Invalid { message: "Invalid FamilySearch branch: ${cfg.branch}" }
+    }
+    if cfg.branch == "all" {
+        return MatchingScope {
+            branch: "all",
+            scoped: false,
+            names: .None,
+            source_paths: source_paths.clone(),
+            allowed_paths: source_paths,
+        }
+    }
+    if cfg.branch == "none" {
+        return MatchingScope {
+            branch: "none",
+            scoped: true,
+            names: .Some(Set.new()),
+            source_paths,
+            allowed_paths: Set.new(),
+        }
+    }
+    if cfg.root_id.trim().is_empty() {
+        return MatchingScope {
+            branch: "all",
+            scoped: false,
+            names: .None,
+            source_paths: source_paths.clone(),
+            allowed_paths: source_paths,
+        }
+    }
+
+    // Build directed parent/child & undirected partner maps
+    let parents_map: Map<str, Vec<str>> = Map.new()
+    let children_map: Map<str, Vec<str>> = Map.new()
+    for edge in doc.parents {
+        let p = edge.0
+        let c = edge.1
+        if p == c || !doc.people.contains(p) || !doc.people.contains(c) { continue }
+        let pl = parents_map.get_cloned(c) ?? []
+        if !pl.contains(p) { pl.push(p.clone()) }
+        parents_map.insert(c.clone(), move pl)
+        let cl = children_map.get_cloned(p) ?? []
+        if !cl.contains(c) { cl.push(c.clone()) }
+        children_map.insert(p.clone(), move cl)
+    }
+    let partners_map: Map<str, Vec<str>> = Map.new()
+    for edge in doc.partners {
+        let a = edge.0
+        let b = edge.1
+        if a == b || !doc.people.contains(a) || !doc.people.contains(b) { continue }
+        let la = partners_map.get_cloned(a) ?? []
+        if !la.contains(b) { la.push(b.clone()) }
+        partners_map.insert(a.clone(), move la)
+        let lb = partners_map.get_cloned(b) ?? []
+        if !lb.contains(a) { lb.push(a.clone()) }
+        partners_map.insert(b.clone(), move lb)
+    }
+
+    let root = find_unique_tree_person(doc.clone(), identities.clone(), cfg.root_id, "root")?
+    let root_parents = parents_map.get_cloned(root) ?? []
+
+    let branch_parent = if cfg.branch == "maternal" {
+        let mid = if !cfg.mother_id.trim().is_empty() { cfg.mother_id } else { cfg.parent_id }
+        find_unique_tree_person(doc.clone(), identities.clone(), mid, "mother")?
+    } else if !cfg.father_id.trim().is_empty() {
+        find_unique_tree_person(doc.clone(), identities.clone(), cfg.father_id, "father")?
+    } else {
+        let mid = if !cfg.mother_id.trim().is_empty() { cfg.mother_id } else { cfg.parent_id }
+        let mother = find_unique_tree_person(doc.clone(), identities.clone(), mid, "mother")?
+        let others: Vec<str> = []
+        for rp in root_parents {
+            if rp != mother { others.push(rp.clone()) }
+        }
+        if others.len() != 1 {
+            fail .Invalid { message: "Cannot infer unique father for $root." }
+        }
+        others[0].clone()
+    }
+
+    if !root_parents.contains(branch_parent) {
+        fail .Invalid { message: "$branch_parent is not recorded as a parent of $root." }
+    }
+
+    let ancestors = bfs_walk([branch_parent.clone()], parents_map.clone())
+    let anc_list: Vec<str> = []
+    for a in ancestors.items_view() { anc_list.push(a.clone()) }
+    let blood = bfs_walk(anc_list.view_of(), children_map.clone())
+
+    // Include 1-hop partners of blood relatives (without ascending spouse ancestry)
+    let members: Set<str> = Set.new()
+    for b in blood.items_view() {
+        members.insert(b.clone())
+        if partners_map.get_view(b) is .Some(ps) {
+            for partner in ps {
+                members.insert(partner.clone())
+            }
+        }
+    }
+
+    // Exclude other parent's side (preserving shared blood descendants like root)
+    let other_starts: Vec<str> = []
+    for rp in root_parents {
+        if rp != branch_parent { other_starts.push(rp.clone()) }
+    }
+    if !other_starts.is_empty() {
+        let other_anc = bfs_walk(other_starts.view_of(), parents_map)
+        let oa_list: Vec<str> = []
+        for a in other_anc.items_view() { oa_list.push(a.clone()) }
+        let other_side = bfs_walk(oa_list.view_of(), children_map)
+        for o in other_side.items_view() {
+            if !blood.contains(o) {
+                let _ = members.remove(o)
+            }
+        }
+    }
+
+    // Unique aliases exclusively belonging to members
+    let alias_owners: Map<str, Set<str>> = Map.new()
+    for name in identities.entries.keys_view() {
+        let k0 = ff.core.norm_key(name)
+        if !k0.is_empty() {
+            let s = alias_owners.get_cloned(k0) ?? Set.new()
+            s.insert(name.clone())
+            alias_owners.insert(move k0, move s)
+        }
+        if identities.entries.get_view(name) is .Some(info) {
+            for a in info.aliases {
+                let ka = ff.core.norm_key(a)
+                if !ka.is_empty() {
+                    let s = alias_owners.get_cloned(ka) ?? Set.new()
+                    s.insert(name.clone())
+                    alias_owners.insert(move ka, move s)
+                }
+            }
+        }
+    }
+    let aliases: Set<str> = Set.new()
+    for k in alias_owners.keys_view() {
+        if alias_owners.get_view(k) is .Some(owners) {
+            if owners.len() == 1 {
+                let all_in = true
+                for o in owners.items_view() {
+                    if !members.contains(o) { all_in = false }
+                }
+                if all_in { aliases.insert(k.clone()) }
+            }
+        }
+    }
+
+    let hints = photo_name_hints(photos, identities, .Some(members.clone()))
+    let allowed_paths: Set<str> = Set.new()
+    for p in hints.keys_view() { allowed_paths.insert(p.clone()) }
+
+    MatchingScope {
+        branch: cfg.branch.clone(),
+        root_name: root,
+        parent_name: branch_parent,
+        scoped: true,
+        names: .Some(members),
+        aliases,
+        source_paths,
+        allowed_paths,
+    }
+}
+
+pub fn MatchingScope.allows_face(s: MatchingScope, face: ff.core.FaceRecord) -> bool {
+    if s.names.is_none() { return true }
+    if !s.source_paths.contains(face.photo) { return true }
+    s.allowed_paths.contains(face.photo)
+}
+
+pub fn MatchingScope.allows_name(s: MatchingScope, name: str) -> bool {
+    if s.branch != "maternal" && s.branch != "paternal" { return true }
+    if s.names is .Some(ns) {
+        if ns.contains(name) { return true }
+    }
+    s.aliases.contains(ff.core.norm_key(name))
+}
+
+pub fn MatchingScope.allows_sample(s: MatchingScope, face: ff.core.FaceRecord, name: str) -> bool {
+    if !s.allows_name(name) { return false }
+    if s.names.is_none() { return true }
+    if !s.source_paths.contains(face.photo) { return true }
+    if !s.allowed_paths.contains(face.photo) { return false }
+    if s.names is .Some(ns) {
+        if ns.contains(name) { return true }
+    }
+    s.aliases.contains(ff.core.norm_key(name))
+}
+
+pub fn load_scope(
+    data_dir: str,
+    photos: [ff.core.PhotoRecord],
+    identities: ff.core.PeopleDoc,
+    doc: ff.core.TreeDoc,
+    branch_override: Option<str>,
+) -> MatchingScope needs { std.sys.Fs } fails { ff.core.Error } {
+    let base = load_matching_config(data_dir)
+    let eff: Option<MatchingConfig> = match (base, branch_override) {
+        (.Some(c), .Some(b)) => .Some(MatchingConfig { branch: b.clone(), ..c }),
+        (.None, .Some(b)) => .Some(MatchingConfig { branch: b.clone() }),
+        (c, .None) => c,
+    }
+    build_scope(photos, identities, doc, eff)?
+}

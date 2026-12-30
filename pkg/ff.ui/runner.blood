@@ -1,0 +1,220 @@
+namespace ff.ui
+
+// Native desktop GUI runner built on `ui.app.Runner` with lazy GPU texture upload & caching
+// for face thumbnails (`<data>/thumbs/<fid>.jpg`) and EXIF-upright photo previews.
+
+/// Decode an image file and convert it to tightly packed straight-alpha RGBA8 bytes resized to `<= max_side`.
+priv fn load_rgba_preview(path: str, max_side: u32) -> Option<(Vec<u8>, u64, u64)> needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read(path)).ok() ?? return .None
+    let img = (try ff.core.decode_upright_image(raw.view_of())).ok() ?? return .None
+    let w = img.w
+    let h = img.h
+    if w == 0u32 || h == 0u32 { return .None }
+    let scaled = if w > max_side || h > max_side {
+        let scale = max_side.to_f64() / std.num.max(w, h).to_f64()
+        let nw = std.num.max(1u32, (w.to_f64() * scale + 0.5).to_u32())
+        let nh = std.num.max(1u32, (h.to_f64() * scale + 0.5).to_u32())
+        (try image.resample(img, nw, nh, .Bilinear)).ok() ?? return .None
+    } else {
+        move img
+    }
+    let rw = scaled.w.to_u64()
+    let rh = scaled.h.to_u64()
+    .Some((scaled.pixels, rw, rh))
+}
+
+/// Collect visible thumbnail face IDs and open photo path for the current route so textures upload lazily.
+pub fn collect_visible_texture_requests(s: AppState) -> (Vec<i64>, Vec<str>) {
+    let fids: Vec<i64> = []
+    let photos: Vec<str> = []
+
+    if s.viewer.open && !s.viewer.photo_path.is_empty() {
+        photos.push(s.viewer.photo_path.clone())
+        for f in s.faces {
+            if f.photo == s.viewer.photo_path { fids.push(f.id) }
+        }
+    }
+
+    match s.route.clone() {
+        .Home => {
+            if !s.photos.is_empty() {
+                let idx = s.home_sample_idx % s.photos.len()
+                photos.push(s.photos[idx].path.clone())
+            }
+        },
+        .Groups => {
+            let lim = std.num.min(s.clusters.clusters.len(), 6u64)
+            for i in 0..lim {
+                let c = s.clusters.clusters[i].clone()
+                let flim = std.num.min(c.faces.len(), 24u64)
+                for j in 0..flim { fids.push(c.faces[j]) }
+            }
+        },
+        .Suggest => {
+            let lim = std.num.min(s.suggest_view.singles.len(), 24u64)
+            for i in 0..lim { fids.push(s.suggest_view.singles[i].face) }
+        },
+        .Check => {
+            let lim = std.num.min(s.check_rows.len(), 24u64)
+            for i in 0..lim { fids.push(s.check_rows[i].face) }
+        },
+        .People | .Portraits | .FamilyTree => {
+            let cnt: u64 = 0
+            for n in s.person_rep_face.keys_view() {
+                if s.person_rep_face.get_cloned(n) is .Some(fid) {
+                    fids.push(fid)
+                    cnt += 1
+                    if cnt >= 48 { break }
+                }
+            }
+        },
+        .PersonDetail { name } | .PersonPortraits { name } => {
+            if s.person_rep_face.get_cloned(name) is .Some(rf) { fids.push(rf) }
+            let cnt: u64 = 0
+            for f in s.faces {
+                if (s.labels.names.get_cloned("${f.id}") ?? "") == name {
+                    fids.push(f.id)
+                    if photos.len() < 18 { photos.push(f.photo.clone()) }
+                    cnt += 1
+                    if cnt >= 32 { break }
+                }
+            }
+        },
+        .Gallery => {
+            let q = ff.core.GalleryQuery {
+                selected: s.gallery.selected_people.clone(),
+                mode: s.gallery.mode.clone(),
+                source: s.gallery.source.clone(),
+                offset: s.gallery.page.to_i64() * 24,
+                limit: 24,
+            }
+            if (try ff.core.query_gallery(s.photos.view_of(), s.faces.view_of(), s.labels.names.clone(), Map.new(), q)).ok() is .Some(res) {
+                for row in res.photos { photos.push(row.path.clone()) }
+            }
+        },
+        .Timeline => {
+            let lim = std.num.min(s.dates.len(), 18u64)
+            for i in 0..lim { photos.push(s.dates[i].path.clone()) }
+        },
+        _ => {},
+    }
+    (fids, photos)
+}
+
+/// Upload up to `budget` missing textures into the active desktop window's GPU atlas.
+priv fn upload_pending_textures(
+    mut r: ui.app.Runner<ui.app.Main, Msg>,
+    mut s: AppState,
+    budget: u64,
+) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let (fids, photos) = collect_visible_texture_requests(s)
+    let uploaded: u64 = 0
+    let thumb_dir = std.path.join(s.cfg.data, "thumbs")
+    let gal_cache = std.path.join(s.cfg.data, "gallery-thumbs")
+
+    // Keep texture table bounded (<= 256 GPU textures)
+    if s.textures.len() > 256 {
+        let drop_keys: Vec<str> = []
+        for k in s.textures.keys_view() {
+            drop_keys.push(k.clone())
+            if drop_keys.len() >= 64 { break }
+        }
+        let _ = r.with_window(ui.app.MAIN) { mut sh =>
+            for k in drop_keys {
+                if s.textures.remove(k) is .Some(id) {
+                    sh.release_image(id)
+                }
+            }
+        }
+    }
+
+    for fid in fids {
+        if uploaded >= budget { break }
+        if fid < 0 { continue }
+        let key = "thumb:$fid"
+        if s.textures.contains(key) { continue }
+        let p = std.path.join(thumb_dir, "$fid.jpg")
+        if load_rgba_preview(p, 160u32) is .Some((px, w, h)) {
+            let new_id = ui.ImageId.none()
+            let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                new_id = sh.upload_image(px.view_of(), w, h)
+            }
+            if !new_id.is_none() {
+                s.textures.insert(move key, new_id)
+                uploaded += 1
+            }
+        }
+    }
+
+    // Build photo lookup map only when needed
+    if uploaded < budget && !photos.is_empty() {
+        let photo_by_path: Map<str, ff.core.PhotoRecord> = Map.new()
+        for ph in s.photos { photo_by_path.insert(ph.path.clone(), ph.clone()) }
+        for pp in photos {
+            if uploaded >= budget { break }
+            let key = "photo:$pp"
+            if s.textures.contains(key) { continue }
+            let src_path = if photo_by_path.get_view(pp) is .Some(rec) {
+                (try ff.core.gallery_thumbnail(rec.clone(), s.cfg.library, gal_cache)).ok() ?? std.path.join(s.cfg.library, pp)
+            } else {
+                std.path.join(s.cfg.library, pp)
+            }
+            if load_rgba_preview(src_path, 800u32) is .Some((px, w, h)) {
+                let new_id = ui.ImageId.none()
+                let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                    new_id = sh.upload_image(px.view_of(), w, h)
+                }
+                if !new_id.is_none() {
+                    s.textures.insert(move key, new_id)
+                    uploaded += 1
+                }
+            }
+        }
+    }
+
+    if uploaded > 0 {
+        r.invalidate(ui.app.MAIN)
+        true
+    } else {
+        false
+    }
+}
+
+/// Launch the native desktop Family Faces window (`0` on clean exit, `2` if window failed to open).
+pub fn run_desktop_app(
+    cfg: ff.core.AppConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, ff.ort.OrtEngine } {
+    let state = init_app_state(cfg)
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let opened = false
+
+    loop {
+        let keep = r.next(
+            mut state,
+            { st, mut sh =>
+                let title = if st.cfg.album_name.is_empty() { "Family Faces" } else { "Family Faces — ${st.cfg.album_name}" }
+                let spec = ui.app.WindowSpec {
+                    kind: ui.app.WindowKind.Standard {
+                        initial_size: ui.Size { w: 1320.0, h: 860.0 },
+                        min: .Some(ui.Size { w: 920.0, h: 620.0 }),
+                    },
+                    theme: if st.dark_mode { .Dark } else { .Light },
+                    capacity: 1024u64,
+                }
+                sh.window_with(ui.app.MAIN, title, spec)
+            },
+            { _wid, st, mut v => draw_app(st, mut v) },
+            { mut st, move msg, mut cmds => update_app(mut st, move msg, mut cmds) },
+        )
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { return 2u8 }
+            opened = true
+        }
+        if !keep { break }
+        if upload_pending_textures(mut r, mut state, 8u64) {
+            r.wake_now()
+        }
+    }
+    0u8
+}

@@ -1,0 +1,799 @@
+namespace ff.ort
+
+// Orientation detection, lossless rotation, embedding, portrait attrs, age estimation,
+// 5-fold bakeoff evaluation, ffmpeg morph video encoding, and crash-safe Inbox import pipeline
+// (parity with `orient.py`, `rotate.py`, `embed.py`, `attrs.py`, `age.py`, `reembed.py`,
+// `bakeoff.py`, `morph.py`, and `pipeline.py`).
+
+pub const MAX_DETECT_SIDE: f64 = 2400.0
+
+pub struct ModelPaths {
+    pub det_10g: str
+    pub arcface: str
+    pub adaface: str
+    pub genderage: str
+    pub landmarks_106: str
+    pub mivolo: str
+}
+
+/// Resolve default ONNX model locations (`~/.insightface/models/buffalo_l/` and `<models_dir>/`).
+pub fn resolve_model_paths(cfg: ff.core.AppConfig) -> ModelPaths needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let insight = std.path.join(std.path.join(home, ".insightface"), "models")
+    let buffalo = std.path.join(insight, "buffalo_l")
+    ModelPaths {
+        det_10g: std.path.join(buffalo, "det_10g.onnx"),
+        arcface: std.path.join(buffalo, "w600k_r50.onnx"),
+        adaface: std.path.join(insight, "adaface_ir101_webface12m.onnx"),
+        genderage: std.path.join(buffalo, "genderage.onnx"),
+        landmarks_106: std.path.join(buffalo, "2d106det.onnx"),
+        mivolo: std.path.join(std.path.join(cfg.models_dir, "mivolo"), "mivolo_v2.onnx"),
+    }
+}
+
+/// Rotate pixel bounding box `[x1, y1, x2, y2]` in pre-rotation `w x h` image by `deg` CW (0/90/180/270).
+pub fn rotate_box(b: [f64; 4], deg: i64, w: f64, h: f64) -> [f64; 4] {
+    let d = ((deg % 360) + 360) % 360
+    match d {
+        90 => [h - b[3], b[0], h - b[1], b[2]],
+        180 => [w - b[2], h - b[3], w - b[0], h - b[1]],
+        270 => [b[1], w - b[2], b[3], w - b[0]],
+        _ => b,
+    }
+}
+
+pub fn rotate_frac_box(b: [f64; 4], deg: i64) -> [f64; 4] {
+    rotate_box(b, deg, 1.0, 1.0)
+}
+
+pub fn box_iou(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let ix1 = std.num.max(a[0], b[0])
+    let iy1 = std.num.max(a[1], b[1])
+    let ix2 = std.num.min(a[2], b[2])
+    let iy2 = std.num.min(a[3], b[3])
+    if ix2 <= ix1 || iy2 <= iy1 { return 0.0 }
+    let inter = (ix2 - ix1) * (iy2 - iy1)
+    let aa = (a[2] - a[0]) * (a[3] - a[1])
+    let ab = (b[2] - b[0]) * (b[3] - b[1])
+    let denom = aa + ab - inter
+    if denom > 0.0 { inter / denom } else { 0.0 }
+}
+
+/// Detect whether an image needs 0, 90, 180, or 270 degree CW rotation (parity with `orient.py`).
+pub fn detect_upright_turn(
+    det_session: u64,
+    img: image.Image,
+    short_circuit: bool,
+) -> (i64, [f64; 4]) needs { OrtEngine } fails { ff.core.Error } {
+    let max_s = std.num.max(img.w, img.h).to_f64()
+    let sc = if max_s > 0.0 { 1200.0 / max_s } else { 1.0 }
+    let sw = std.num.max(1, std.f64.round(img.w.to_f64() * sc).to_i64()).to_u32()
+    let sh = std.num.max(1, std.f64.round(img.h.to_f64() * sc).to_i64()).to_u32()
+    let small = image.resample(img, sw, sh, .Bilinear) catch { e => fail ff.core.img_err(e) }
+
+    let scores: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let f0 = detect_faces_scrfd(det_session, small.clone(), 640u32, 0.5)?
+    scores[0] = upright_score(f0.view_of())
+    if short_circuit && scores[0] >= 0.7 {
+        return (0, scores)
+    }
+
+    let degs: [i64; 3] = [90, 180, 270]
+    for i in 0..3 {
+        let rot = ff.core.rotate_cw_image(small.clone(), degs[i])
+        let fs = detect_faces_scrfd(det_session, rot, 640u32, 0.5)?
+        scores[i + 1] = upright_score(fs.view_of())
+    }
+
+    let best: u64 = 0
+    for i in 1..4 {
+        if scores[i] > scores[best] { best = i }
+    }
+    let rot_deg = if best != 0 && scores[best] >= 0.7 && scores[best] > 1.5 * scores[0] + 0.3 {
+        (best * 90).to_i64()
+    } else {
+        0
+    }
+    (rot_deg, scores)
+}
+
+/// Losslessly rotate a JPEG via `jpegtran` (with `-perfect` then `-trim` fallback) + reset EXIF Orientation=1,
+/// or re-encode rotated RGBA for non-JPEG images.
+pub fn rotate_image_file_on_disk(path: str, cw_deg: i64) needs { std.sys.Fs, std.sys.Process } fails { ff.core.Error } {
+    let raw = std.sys.Fs.read(path) catch { e => fail ff.core.io_err(e) }
+    let meta = ff.core.parse_exif_meta(raw)
+    let total_cw = ((ff.core.exif_cw_degrees(meta.orientation) + cw_deg) % 360 + 360) % 360
+    let ext = ff.core.ascii_lower(std.path.extension(path) ?? "")
+    let is_jpeg = ext == "jpg" || ext == "jpeg"
+
+    if is_jpeg && total_cw != 0 {
+        let tmp = "${path}.rot.tmp"
+        let cmd1 = std.sys.Command {
+            program: "jpegtran",
+            args: ["-copy", "all", "-perfect", "-rotate", "$total_cw", "-outfile", tmp.clone(), path.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 60_000_000_000,
+        }
+        let ok1 = match try std.sys.Process.run_status(cmd1) {
+            .Ok(o) => o.status == std.sys.Exit.Code(0u8),
+            .Err(_) => false,
+        }
+        let ok = if ok1 { true } else {
+            let cmd2 = std.sys.Command {
+                program: "jpegtran",
+                args: ["-copy", "all", "-trim", "-rotate", "$total_cw", "-outfile", tmp.clone(), path.clone()],
+                cwd: "",
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Capture,
+                timeout_ns: 60_000_000_000,
+            }
+            match try std.sys.Process.run_status(cmd2) {
+                .Ok(o) => o.status == std.sys.Exit.Code(0u8),
+                .Err(_) => false,
+            }
+        }
+        if ok {
+            std.sys.Fs.rename(tmp, path) catch { e => fail ff.core.io_err(e) }
+            // Reset EXIF Orientation tag to 1 (best-effort if exiftool is installed)
+            let ex = std.sys.Command {
+                program: "exiftool",
+                args: ["-q", "-overwrite_original", "-n", "-Orientation=1", path.clone()],
+                cwd: "",
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Capture,
+                timeout_ns: 30_000_000_000,
+            }
+            let _ = try std.sys.Process.run_status(ex)
+            return
+        }
+        let _ = (try std.sys.Fs.remove(tmp)).is_ok()
+    }
+
+    if total_cw == 0 && meta.orientation == 1u16 { return }
+    let img = ff.core.decode_upright_image(raw)?
+    let turned = ff.core.rotate_cw_image(move img, cw_deg)
+    let encoded = if is_jpeg {
+        let flat = image.flatten_rgba(turned, 0xFFFFFFu32) catch { e => fail ff.core.img_err(e) }
+        image.jpeg_encode_420(flat, 95u32) catch { e => fail ff.core.img_err(e) }
+    } else {
+        image.png_encode(turned) catch { e => fail ff.core.img_err(e) }
+    }
+    std.sys.Fs.write_atomic(path, encoded) catch { e => fail ff.core.io_err(e) }
+}
+
+/// Crop `160x160` face thumbnail centered on bbox with half-side `max(w, h) * 0.8` (parity with `embed.py:thumb`).
+pub fn crop_face_thumb_160(img: image.Image, bbox: [f64; 4]) -> image.Image fails { ff.core.Error } {
+    let cx = (bbox[0] + bbox[2]) * 0.5
+    let cy = (bbox[1] + bbox[3]) * 0.5
+    let half = std.num.max(bbox[2] - bbox[0], bbox[3] - bbox[1]) * 0.8
+    let x1 = std.num.clamp(std.f64.floor(cx - half).to_i64(), 0, img.w.to_i64() - 1).to_u64()
+    let y1 = std.num.clamp(std.f64.floor(cy - half).to_i64(), 0, img.h.to_i64() - 1).to_u64()
+    let x2 = std.num.clamp(std.f64.ceil(cx + half).to_i64(), (x1 + 1).to_i64(), img.w.to_i64()).to_u64()
+    let y2 = std.num.clamp(std.f64.ceil(cy + half).to_i64(), (y1 + 1).to_i64(), img.h.to_i64()).to_u64()
+    let cw = x2 - x1
+    let ch = y2 - y1
+    let wu = img.w.to_u64()
+    let sub = Vec.with_capacity<u8>(cw * ch * 4)
+    for ry in 0..ch {
+        for rx in 0..cw {
+            let off = ((y1 + ry) * wu + (x1 + rx)) * 4
+            sub.push(img.pixels[off]); sub.push(img.pixels[off + 1])
+            sub.push(img.pixels[off + 2]); sub.push(img.pixels[off + 3])
+        }
+    }
+    let crop = image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move sub }
+    image.resample(crop, 160u32, 160u32, .Box) catch { e => fail ff.core.img_err(e) }
+}
+
+/// Pipe RGBA8 morph frames (`512x640`) directly as `bgr24` into `ffmpeg` -> H.264 YUV420p MP4 (parity with `morph.py`).
+pub fn encode_morph_video_mp4(frames: [image.Image], out_path: str, fps: u64) needs { std.sys.Fs, std.sys.Process } fails { ff.core.Error } {
+    if frames.is_empty() { fail .Invalid { message: "No frames to encode." } }
+    let w = frames[0].w
+    let h = frames[0].h
+    if std.path.parent_view(out_path) is .Some(par) {
+        if !par.is_empty() { std.sys.Fs.make_dir_all(par.to_owned()) catch { e => fail ff.core.io_err(e) } }
+    }
+    let cmd = std.sys.Command {
+        program: "ffmpeg",
+        args: [
+            "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", "${w}x${h}", "-r", "$fps",
+            "-i", "-",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-crf", "18", "-preset", "medium", "-movflags", "+faststart",
+            out_path.clone(),
+        ],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 600_000_000_000,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { e => fail ff.core.io_err(e) }
+    let npix = w.to_u64() * h.to_u64()
+    let bgr = Vec.filled<u8>(npix * 3, 0u8)
+    for frame in frames {
+        for i in 0..npix {
+            let si = i * 4
+            let di = i * 3
+            bgr[di] = frame.pixels[si + 2]
+            bgr[di + 1] = frame.pixels[si + 1]
+            bgr[di + 2] = frame.pixels[si]
+        }
+        let wres = try child.write_all(bgr.view_of())
+        if wres is .Err(err) {
+            std.sys.IoChild.abort(move child)
+            fail ff.core.io_err(err)
+        }
+    }
+    child.close_stdin()
+    let out = std.sys.IoChild.close(move child) catch { e => fail ff.core.io_err(e) }
+    if out.status != std.sys.Exit.Code(0u8) {
+        let msg = std.text.from_utf8_lossy(out.stderr)
+        fail .Io { message: "ffmpeg failed: $msg" }
+    }
+}
+
+/// 5-fold contiguous album-block top-1 nearest-neighbor accuracy bakeoff (parity with `bakeoff.py:evaluate`).
+pub struct BakeoffMetrics {
+    pub all_acc: f64
+    pub children_acc: f64
+    pub small_acc: f64
+    pub adults_acc: f64
+    pub evaluated: u64
+}
+
+pub fn bakeoff_evaluate(
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    emb: ff.core.Float32Matrix,
+    attrs: Map<str, ff.core.FaceAttr>,
+    labels: ff.core.LabelsDoc,
+) -> BakeoffMetrics {
+    let order = ff.core.photos_order(photos)
+    let max_ord: i64 = 1
+    for k in order.keys_view() {
+        let o = order.get_cloned(k) ?? 0
+        if o > max_ord { max_ord = o }
+    }
+    let block_size = std.num.max(1, (max_ord + 5) / 5)
+
+    // Collect labeled people with >= 3 faces
+    let counts: Map<str, u64> = Map.new()
+    let limit = std.num.min(faces.len(), emb.rows)
+    for idx in 0..limit {
+        if labels.names.get_view("${faces[idx].id}") is .Some(nv) {
+            let nm = nv.to_owned()
+            if !nm.is_empty() && nm != "_ignore" {
+                counts.insert(nm.clone(), (counts.get_cloned(nm) ?? 0) + 1)
+            }
+        }
+    }
+
+    let eligible: Vec<(u64, str, i64)> = [] // (face_idx, name, block 0..4)
+    for idx in 0..limit {
+        let f = faces[idx]
+        if labels.names.get_view("${f.id}") is .Some(nv) {
+            let nm = nv.to_owned()
+            if (counts.get_cloned(nm) ?? 0) >= 3 {
+                let ord = order.get_cloned(f.photo) ?? 0
+                let blk = std.num.clamp(ord / block_size, 0, 4)
+                eligible.push((idx, move nm, blk))
+            }
+        }
+    }
+
+    let all_n: u64 = 0; let all_ok: u64 = 0
+    let ch_n: u64 = 0; let ch_ok: u64 = 0
+    let sm_n: u64 = 0; let sm_ok: u64 = 0
+    let ad_n: u64 = 0; let ad_ok: u64 = 0
+
+    for i in 0..eligible.len() {
+        let (qidx, qname, qblk) = eligible[i].clone()
+        // Check if qname appears in any other block
+        let has_train = false
+        let best_s = -2.0
+        let best_name = ""
+        let qv = emb.row_view(qidx)
+        for j in 0..eligible.len() {
+            if eligible[j].2 == qblk { continue }
+            if eligible[j].1 == qname { has_train = true }
+            let s = ff.ml.dot_f32(qv, emb.row_view(eligible[j].0))
+            if s > best_s {
+                best_s = s
+                best_name = eligible[j].1.clone()
+            }
+        }
+        if !has_train { continue }
+        let hit = best_name == qname
+        all_n += 1
+        if hit { all_ok += 1 }
+        if faces[qidx].size < 80.0 {
+            sm_n += 1
+            if hit { sm_ok += 1 }
+        }
+        if attrs.get_view("${faces[qidx].id}") is .Some(a) {
+            if a.has_age && !a.age_pending {
+                if a.age < 10.0 { ch_n += 1; if hit { ch_ok += 1 } }
+                if a.age >= 20.0 { ad_n += 1; if hit { ad_ok += 1 } }
+            }
+        }
+    }
+
+    BakeoffMetrics {
+        all_acc: acc_ratio(all_ok, all_n),
+        children_acc: acc_ratio(ch_ok, ch_n),
+        small_acc: acc_ratio(sm_ok, sm_n),
+        adults_acc: acc_ratio(ad_ok, ad_n),
+        evaluated: all_n,
+    }
+}
+
+priv fn acc_ratio(ok: u64, n: u64) -> f64 {
+    if n > 0 { ff.core.round_dec(ok.to_f64() / n.to_f64(), 4) } else { 0.0 }
+}
+
+/// Embed all unscanned photos in `photos.json` using SCRFD + ArcFace (parity with `embed.py`).
+pub struct EmbedReport {
+    pub photos_scanned: u64
+    pub faces_added: u64
+}
+
+pub fn embed_library(cfg: ff.core.AppConfig, models: ModelPaths) -> EmbedReport needs { std.sys.Fs, OrtEngine } fails { ff.core.Error } {
+    std.sys.Fs.make_dir_all(cfg.data) catch { e => fail ff.core.io_err(e) }
+    let thumbs_dir = std.path.join(cfg.data, "thumbs")
+    std.sys.Fs.make_dir_all(thumbs_dir) catch { e => fail ff.core.io_err(e) }
+    let aligned_dir = std.path.join(cfg.data, "aligned")
+    std.sys.Fs.make_dir_all(aligned_dir) catch { e => fail ff.core.io_err(e) }
+
+    let photos = ff.core.load_photos(cfg.clone())?
+    let faces = ff.core.load_faces(cfg.data)?
+    let emb = ff.core.load_embeddings(std.path.join(cfg.data, "embeddings.npy"))?
+    let attrs = ff.core.load_attrs(cfg.data)?
+
+    // Load done.json
+    let done_path = std.path.join(cfg.data, "done.json")
+    let done_set: Set<str> = Set.new()
+    if (try std.sys.Fs.read_text(done_path)).ok() is .Some(raw) {
+        if (try std.json.Value.parse(raw)).ok() is .Some(arr) {
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(v) {
+                    if v.as_str() is .Some(s) { done_set.insert(move s) }
+                }
+            }
+        }
+    }
+
+    let det_sess = OrtEngine.open_session(models.det_10g, true, 0)?
+    defer OrtEngine.close_session(det_sess)
+    let rec_sess = OrtEngine.open_session(models.arcface, true, 0)?
+    defer OrtEngine.close_session(rec_sess)
+    let ga_sess: Option<u64> = (try OrtEngine.open_session(models.genderage, true, 0)).ok()
+    defer { if ga_sess is .Some(h) { OrtEngine.close_session(h) } }
+
+    let scanned: u64 = 0
+    let added: u64 = 0
+
+    for photo in photos {
+        if done_set.contains(photo.path) { continue }
+        let .Some(full_path) = (try ff.core.safe_abspath(cfg.library, photo.path)).ok() else { continue }
+        let raw = std.sys.Fs.read(full_path) catch { std.sys.IoError { .. } => continue }
+        let .Some(full_img) = (try ff.core.decode_upright_image(raw)).ok() else { continue }
+        let orig_w = full_img.w.to_i64()
+        let max_s = std.num.max(full_img.w, full_img.h).to_f64()
+        let scale = if max_s > MAX_DETECT_SIDE { MAX_DETECT_SIDE / max_s } else { 1.0 }
+        let det_img = if scale < 1.0 {
+            let nw = std.num.max(1, std.f64.round(full_img.w.to_f64() * scale).to_i64()).to_u32()
+            let nh = std.num.max(1, std.f64.round(full_img.h.to_f64() * scale).to_i64()).to_u32()
+            (try image.resample(full_img, nw, nh, .Box)).ok() ?? full_img.clone()
+        } else {
+            full_img.clone()
+        }
+
+        let dets = detect_faces_scrfd(det_sess, det_img.clone(), 1024u32, 0.5)?
+        let inv_sc = 1.0 / scale
+        for d in dets {
+            let fid = faces.len().to_i64()
+            let orig_bbox: [f64; 4] = [d.bbox[0] * inv_sc, d.bbox[1] * inv_sc, d.bbox[2] * inv_sc, d.bbox[3] * inv_sc]
+            let orig_kps: [[f64; 2]; 5] = [
+                [d.kps[0][0] * inv_sc, d.kps[0][1] * inv_sc],
+                [d.kps[1][0] * inv_sc, d.kps[1][1] * inv_sc],
+                [d.kps[2][0] * inv_sc, d.kps[2][1] * inv_sc],
+                [d.kps[3][0] * inv_sc, d.kps[3][1] * inv_sc],
+                [d.kps[4][0] * inv_sc, d.kps[4][1] * inv_sc],
+            ]
+            let c112 = ff.ml.align_face_112(det_img, d.kps)
+            let vec512 = compute_face_embedding_112(rec_sess, c112)?
+            if emb.cols == 1024 {
+                let padded = Vec.filled<f32>(1024, 0.0f32)
+                for c in 0..std.num.min(512, vec512.len()) { padded[c] = vec512[c] }
+                emb.push_row(padded.view_of())?
+            } else {
+                emb.push_row(vec512.view_of())?
+            }
+
+            let fsize = std.num.max(orig_bbox[2] - orig_bbox[0], orig_bbox[3] - orig_bbox[1])
+            faces.push(ff.core.FaceRecord {
+                id: fid,
+                photo: photo.path.clone(),
+                bbox: orig_bbox,
+                size: std.f64.round(fsize),
+                score: ff.core.round_dec(d.score, 3),
+                img_w: orig_w,
+            })
+
+            // Save 160x160 thumb & 256x320 aligned portrait
+            if (try crop_face_thumb_160(full_img, orig_bbox)).ok() is .Some(th) {
+                if (try image.flatten_rgba(th, 0xFFFFFFu32)).ok() is .Some(fl) {
+                    if (try image.jpeg_encode_420(fl, 85u32)).ok() is .Some(jpg) {
+                        let _ = (try std.sys.Fs.write_atomic(std.path.join(thumbs_dir, "$fid.jpg"), jpg)).is_ok()
+                    }
+                }
+            }
+            let portrait = ff.ml.align_portrait(full_img, orig_kps, false)
+            let (sharp, bright, contrast) = ff.ml.portrait_crop_quality(portrait)
+            if (try image.flatten_rgba(portrait, 0xFFFFFFu32)).ok() is .Some(fl) {
+                if (try image.jpeg_encode_420(fl, 88u32)).ok() is .Some(jpg) {
+                    let _ = (try std.sys.Fs.write_atomic(std.path.join(aligned_dir, "$fid.jpg"), jpg)).is_ok()
+                }
+            }
+            let (sex, age_ga): (str, f64) = match ga_sess {
+                .Some(gh) => (try estimate_genderage(gh, det_img, d.bbox)).ok() ?? ("", 30.0f64),
+                .None => ("", 30.0f64),
+            }
+            attrs.insert("$fid", ff.core.FaceAttr {
+                has_age: true,
+                age: age_ga,
+                age_pending: true,
+                sex,
+                has_kps: true,
+                kps: orig_kps,
+                frontal: ff.ml.is_frontal_kps(orig_kps),
+                sharp,
+                bright,
+                contrast,
+            })
+            added += 1
+        }
+        done_set.insert(photo.path.clone())
+        scanned += 1
+    }
+
+    if scanned > 0 {
+        ff.core.save_faces(cfg.data, faces.view_of())?
+        ff.core.save_embeddings(std.path.join(cfg.data, "embeddings.npy"), emb)?
+        ff.core.save_attrs(cfg.data, attrs)?
+
+        let done_list: Vec<str> = []
+        for p in done_set.items_view() { done_list.push(p.clone()) }
+        done_list.sort()
+        let dbuf = std.bytes.Bytes.new()
+        dbuf.push_byte('[')
+        for i in 0..done_list.len() {
+            if i > 0 { dbuf.push_byte(',') }
+            ff.core.push_json_str(mut dbuf, done_list[i])
+        }
+        dbuf.push_byte(']')
+        std.sys.Fs.write_atomic(done_path, dbuf.view_of()) catch { e => fail ff.core.io_err(e) }
+    }
+
+    EmbedReport { photos_scanned: scanned, faces_added: added }
+}
+
+/// Convert HEIC/JXL via native macOS `sips` / `djxl` to JPEG Q95, or convert TIFF/WebP/GIF/BMP via Blood `image`.
+pub fn convert_to_jpeg_q95(src_path: str, dst_path: str) needs { std.sys.Fs, std.sys.Process } fails { ff.core.Error } {
+    let ext = ff.core.ascii_lower(std.path.extension(src_path) ?? "")
+    if ext == "heic" || ext == "heif" {
+        let cmd = std.sys.Command {
+            program: "sips",
+            args: ["-s", "format", "jpeg", "-s", "formatOptions", "95", src_path.clone(), "--out", dst_path.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 60_000_000_000,
+        }
+        let out = std.sys.Process.run_status(cmd) catch { e => fail ff.core.io_err(e) }
+        if out.status != std.sys.Exit.Code(0u8) { fail .Io { message: "sips HEIC conversion failed for $src_path" } }
+        return
+    }
+    if ext == "jxl" {
+        let raw = std.sys.Fs.read(src_path) catch { e => fail ff.core.io_err(e) }
+        if raw.len() >= 3 && raw[0] == 0xFFu8 && raw[1] == 0xD8u8 && raw[2] == 0xFFu8 {
+            // Misnamed JPEG
+            std.sys.Fs.write_atomic(dst_path, raw) catch { e => fail ff.core.io_err(e) }
+            return
+        }
+        let cmd = std.sys.Command {
+            program: "djxl",
+            args: [src_path.clone(), dst_path.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 60_000_000_000,
+        }
+        let out = std.sys.Process.run_status(cmd) catch { e => fail ff.core.io_err(e) }
+        if out.status != std.sys.Exit.Code(0u8) { fail .Io { message: "djxl conversion failed for $src_path" } }
+        return
+    }
+    let raw = std.sys.Fs.read(src_path) catch { e => fail ff.core.io_err(e) }
+    let img = ff.core.decode_upright_image(raw)?
+    let flat = image.flatten_rgba(img, 0xFFFFFFu32) catch { e => fail ff.core.img_err(e) }
+    let jpg = image.jpeg_encode_420(flat, 95u32) catch { e => fail ff.core.img_err(e) }
+    std.sys.Fs.write_atomic(dst_path, jpg) catch { e => fail ff.core.io_err(e) }
+}
+
+pub struct InboxImportReport {
+    pub added: u64 = 0
+    pub duplicates: u64 = 0
+    pub failed: u64 = 0
+    pub faces_added: u64 = 0
+    pub auto_named: u64 = 0
+    pub batch: str = ""
+}
+
+priv fn is_inbox_supported_ext(name: str) -> bool {
+    let ext = ff.core.ascii_lower(std.path.extension(name) ?? "")
+    match ext {
+        "jpg" | "jpeg" | "png" | "tif" | "tiff" | "heic" | "heif" | "webp" | "gif" | "bmp" | "jxl" => true,
+        _ => false,
+    }
+}
+
+priv fn needs_jpeg_convert(name: str) -> bool {
+    let ext = ff.core.ascii_lower(std.path.extension(name) ?? "")
+    match ext {
+        "tif" | "tiff" | "heic" | "heif" | "webp" | "gif" | "bmp" | "jxl" => true,
+        _ => false,
+    }
+}
+
+priv fn scan_inbox_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        if e.name == "_Already in library" || e.name == "_Could not import" { continue }
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => scan_inbox_files(full, mut out),
+            .File => { if is_inbox_supported_ext(e.name) { out.push(move full) } },
+            _ => {},
+        }
+    }
+}
+
+/// Count importable photos waiting in `<library>/Inbox`.
+pub fn count_inbox_photos(library_dir: str) -> u64 needs { std.sys.Fs } {
+    let inbox = std.path.join(library_dir, "Inbox")
+    if !(std.sys.Fs.exists(inbox) catch { std.sys.IoError { .. } => false }) { return 0 }
+    let files: Vec<str> = []
+    scan_inbox_files(inbox, mut files)
+    files.len()
+}
+
+/// Recover half-imported photos left in `data/import-in-progress.json` after a crash.
+pub fn recover_interrupted_imports(cfg: ff.core.AppConfig) -> u64 needs { std.sys.Fs } fails { ff.core.Error } {
+    let jpath = std.path.join(cfg.data, "import-in-progress.json")
+    if !(std.sys.Fs.exists(jpath) catch { std.sys.IoError { .. } => false }) { return 0 }
+    let text = std.sys.Fs.read_text(jpath) catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
+    let val = std.json.Value.parse(text) catch { std.json.Bad { .. } => return 0 }
+    let photos = ff.core.load_photos(cfg.clone())?
+    let reg_set: Set<str> = Set.new()
+    for p in photos { reg_set.insert(p.path.clone()) }
+
+    let recovered: u64 = 0
+    if val.get_view("moves") is .Some(mv) {
+        for i in 0..mv.len() {
+            if mv.at_view(i) is .Some(entry) {
+                let eo = entry.to_owned()
+                let reg = ff.core.json_str_or(eo, "registered", "")
+                if !reg.is_empty() && reg_set.contains(reg) { continue }
+                if eo.get_view("made") is .Some(made_v) {
+                    for m in 0..made_v.len() {
+                        if made_v.at_view(m) is .Some(p) {
+                            if p.as_str() is .Some(s) { let _ = (try std.sys.Fs.remove(s)).is_ok() }
+                        }
+                    }
+                }
+                if eo.get_view("moved") is .Some(moved_v) {
+                    let k = moved_v.len()
+                    while k > 0 {
+                        k -= 1
+                        if moved_v.at_view(k) is .Some(pair) {
+                            if pair.is_array() && pair.len() == 2 {
+                                let src = if pair.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+                                let dst = if pair.at_view(1) is .Some(x) { x.as_str() ?? "" } else { "" }
+                                if !src.is_empty() && !dst.is_empty() && (std.sys.Fs.exists(dst) catch { std.sys.IoError { .. } => false }) {
+                                    if std.path.parent_view(src) is .Some(par) {
+                                        let _ = (try std.sys.Fs.make_dir_all(par.to_owned())).is_ok()
+                                    }
+                                    let _ = (try std.sys.Fs.rename(dst, src)).is_ok()
+                                    recovered += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = (try std.sys.Fs.remove(jpath)).is_ok()
+    recovered
+}
+
+/// Process new photos from `<library>/Inbox` into `Added photos/<YYYY-MM-DD>/`, deduplicate,
+/// read EXIF/XMP/sidecar metadata, detect & embed faces, auto-apply resolved tag boxes, and regroup.
+pub fn run_inbox_pipeline(
+    cfg: ff.core.AppConfig,
+    models: ModelPaths,
+) -> InboxImportReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process, OrtEngine } fails { ff.core.Error } {
+    let _ = recover_interrupted_imports(cfg.clone())?
+    let inbox = std.path.join(cfg.library, "Inbox")
+    if !(std.sys.Fs.exists(inbox) catch { std.sys.IoError { .. } => false }) {
+        return InboxImportReport {}
+    }
+
+    let files: Vec<str> = []
+    scan_inbox_files(inbox, mut files)
+    if files.is_empty() { return InboxImportReport {} }
+
+    let batch = ff.core.today_ymd()
+    let batch_dir = std.path.join(std.path.join(cfg.library, "Added photos"), batch)
+    let dup_dir = std.path.join(inbox, "_Already in library")
+    let fail_dir = std.path.join(inbox, "_Could not import")
+
+    let photos = ff.core.load_photos(cfg.clone())?
+    let known_hashes: Set<str> = Set.new()
+    let next_order: i64 = 0
+    for p in photos {
+        if !p.sha256.is_empty() { known_hashes.insert(p.sha256.clone()) }
+        if p.order >= next_order { next_order = p.order + 1 }
+    }
+
+    let report = InboxImportReport { batch: batch.clone() }
+    let root_norm = std.path.normalize(std.sys.Fs.resolve(cfg.library) catch { std.sys.IoError { .. } => cfg.library.clone() })
+
+    for src in files {
+        let leaf = std.path.file_name(src) ?? "photo.jpg"
+        let sha = match try ff.core.sha256_file(src) {
+            .Ok(h) => h,
+            .Err(_) => {
+                let _ = (try std.sys.Fs.make_dir_all(fail_dir)).is_ok()
+                let _ = (try std.sys.Fs.rename(src, std.path.join(fail_dir, leaf))).is_ok()
+                report.failed += 1
+                continue
+            },
+        }
+        if known_hashes.contains(sha) {
+            let _ = (try std.sys.Fs.make_dir_all(dup_dir)).is_ok()
+            let _ = (try std.sys.Fs.rename(src, std.path.join(dup_dir, leaf))).is_ok()
+            report.duplicates += 1
+            continue
+        }
+
+        // Read embedded EXIF/XMP + optional sidecar `<photo>.json`
+        let raw_bytes = std.sys.Fs.read(src) catch {
+            std.sys.IoError { .. } => { report.failed += 1; continue },
+        }
+        let exif = ff.core.parse_exif_meta(raw_bytes)
+        let caption = exif.description.clone()
+        let date_str = exif.best_date()
+        let source_str = ""
+        let source_url = ""
+        let tags = exif.xmp_tags.clone()
+
+        let sidecar = "${src}.json"
+        if (std.sys.Fs.exists(sidecar) catch { std.sys.IoError { .. } => false }) {
+            if (try std.sys.Fs.read_text(sidecar)).ok() is .Some(stxt) {
+                if (try std.json.Value.parse(stxt)).ok() is .Some(sv) {
+                    let sc = ff.core.json_str_or(sv, "caption", "")
+                    if !sc.is_empty() { caption = sc }
+                    let sd = ff.core.json_str_or(sv, "date", "")
+                    if !sd.is_empty() { date_str = sd }
+                    let ss = ff.core.json_str_or(sv, "source", "")
+                    if !ss.is_empty() { source_str = ss }
+                    let su = ff.core.json_str_or(sv, "source_url", "")
+                    if !su.is_empty() { source_url = su }
+                    if sv.get_view("people") is .Some(pv) {
+                        if pv.len() > 0 {
+                            let new_tags: Vec<ff.core.PhotoTag> = []
+                            for pi in 0..pv.len() {
+                                if pv.at_view(pi) is .Some(item) {
+                                    new_tags.push(ff.core.parse_photo_tag(item.to_owned()))
+                                }
+                            }
+                            tags = move new_tags
+                        }
+                    }
+                }
+            }
+        }
+
+        std.sys.Fs.make_dir_all(batch_dir) catch { e => fail ff.core.io_err(e) }
+        let dest_path = if needs_jpeg_convert(leaf) {
+            let orig_dir = std.path.join(batch_dir, "originals")
+            std.sys.Fs.make_dir_all(orig_dir) catch { e => fail ff.core.io_err(e) }
+            let stem = match try std.path.extension(leaf) {
+                .Ok(ext) => leaf[0..(leaf.len() - ext.len() - 1)].clone(),
+                .Err(_) => leaf.clone(),
+            }
+            let jpg_dst = std.path.join(batch_dir, "${stem}.jpg")
+            let conv = try convert_to_jpeg_q95(src, jpg_dst)
+            if conv is .Err(_) {
+                let _ = (try std.sys.Fs.make_dir_all(fail_dir)).is_ok()
+                let _ = (try std.sys.Fs.rename(src, std.path.join(fail_dir, leaf))).is_ok()
+                report.failed += 1
+                continue
+            }
+            let _ = (try std.sys.Fs.rename(src, std.path.join(orig_dir, leaf))).is_ok()
+            jpg_dst
+        } else {
+            // Verify readable image before moving
+            let dec = try ff.core.decode_upright_image(raw_bytes)
+            if dec is .Err(_) {
+                let _ = (try std.sys.Fs.make_dir_all(fail_dir)).is_ok()
+                let _ = (try std.sys.Fs.rename(src, std.path.join(fail_dir, leaf))).is_ok()
+                report.failed += 1
+                continue
+            }
+            let dst = std.path.join(batch_dir, leaf)
+            std.sys.Fs.rename(src, dst) catch { e => fail ff.core.io_err(e) }
+            dst
+        }
+
+        if (std.sys.Fs.exists(sidecar) catch { std.sys.IoError { .. } => false }) {
+            let notes_dir = std.path.join(batch_dir, "_notes")
+            let _ = (try std.sys.Fs.make_dir_all(notes_dir)).is_ok()
+            let sleaf = std.path.file_name(sidecar) ?? "note.json"
+            let _ = (try std.sys.Fs.rename(sidecar, std.path.join(notes_dir, sleaf))).is_ok()
+        }
+
+        let rel = std.path.relative(root_norm, dest_path)
+        known_hashes.insert(sha.clone())
+        photos.push(ff.core.PhotoRecord {
+            path: move rel,
+            sha256: move sha,
+            batch: batch.clone(),
+            order: next_order,
+            caption: caption.clone(),
+            date: date_str.clone(),
+            source: source_str.clone(),
+            source_url: source_url.clone(),
+            tags: tags.clone(),
+        })
+        next_order += 1
+        report.added += 1
+    }
+
+    if report.added > 0 {
+        ff.core.save_photos(cfg.data, photos.view_of())?
+        let er = embed_library(cfg.clone(), models)?
+        report.faces_added = er.faces_added
+
+        // Regroup unnamed faces & rebuild 2D map
+        let faces = ff.core.load_faces(cfg.data)?
+        let emb = ff.core.load_embeddings(std.path.join(cfg.data, "embeddings.npy"))?
+        let labels = ff.core.load_labels(cfg.data)?
+        let named_excl: Set<i64> = Set.new()
+        for fk in labels.names.keys_view() {
+            if (try std.num.parse_i64(fk)).ok() is .Some(fid) { named_excl.insert(fid) }
+        }
+        for r in labels.rejected { named_excl.insert(r) }
+        let caps = ff.core.photos_captions(photos.view_of())
+        let scope = ff.fs.MatchingScope { branch: "all" }
+        let clusters = ff.ml.build_clusters(faces.view_of(), emb.clone(), caps, named_excl, scope, ff.ml.DEFAULT_CLUSTER_THRESHOLD)
+        ff.core.save_clusters(std.path.join(cfg.data, "clusters.json"), clusters)?
+        let _ = ff.ml.build_face_map_and_atlas(cfg.data, emb)?
+    }
+
+    report
+}

@@ -1,113 +1,107 @@
 # Family Faces
 
-I built Family Faces to put names to the people in my family's photo albums: about 18,000
-photos and more than 42,000 faces across several generations. It finds every face, groups the ones
-that look alike so I can name a whole group at once, and links the people to our family tree.
+Find every face in your family photos, put names to them, and link the people to a family tree.
+Everything runs natively on your own computer in **Blood** — zero Python runtime, zero local web
+server, and your photos and names never leave your machine.
 
-It runs entirely on your own computer, so your photos and names never leave it. I am making it open
-source so other families can do the same with their albums.
-
-- **Finds and groups faces.** Detects faces with InsightFace and groups the ones that look alike,
-  so you name a whole group at once.
+- **Native desktop GUI.** Built directly on Blood's `pkg/ui` following the "Light table" system in
+  [`DESIGN.md`](DESIGN.md) with Light and Dark modes, command palette (`⌘K`), keyboard shortcuts,
+  Photo Viewer, UMAP face map, interactive family tree, and one-click undo/redo.
+- **Finds and groups faces.** Runs SCRFD, ArcFace, AdaFace, GenderAge, 2D106 landmarks, and MiVOLO
+  ONNX models through Blood C FFI (`libonnxruntime`, dynamically loaded with CoreML EP + CPU
+  fallback), then clusters faces with exact UPGMA cosine linkage.
 - **Suggests names, never applies them.** Likely matches come with a score, and nothing is named
-  until you click. Every change can be undone from History.
-- **Builds a family tree.** Add parents, partners and children, filter people by how closely they
-  are related, and export GEDCOM for Ancestry, FamilySearch or any genealogy app.
-- **Works with FamilySearch in both directions.** It reads the face tags relatives have added to
-  FamilySearch Memories and uses those faces to find the same people in my albums, and it sends my
-  named faces back to FamilySearch as tagged photos. That loop is how strangers in my albums get
-  names.
-- **Dates undated photos.** Estimates when a photo was taken from its caption, the ages of the
-  people in it against their birth years, and how colourful the print is.
-- **Shows people across their lives.** Portraits by age, "growing up" morph videos, and average
-  faces by generation along the tree.
+  until you click. Every change is logged to `history.jsonl` and can be undone from **History**.
+- **Builds a family tree.** Add parents, partners, and children, expand hidden generations in place,
+  filter people by relationship distance, and export GEDCOM 5.5.1 for Ancestry, FamilySearch, or any
+  genealogy app.
+- **Dates undated photos.** Estimates when a photo was taken from captions, estimated ages against
+  family birth years, and print colourfulness.
+- **Shows people across their lives.** Age-band portraits, generational resemblance levels, CIELAB
+  composites, and Delaunay face morphs.
+- **Full data compatibility.** Reads and writes the exact `<library>/.family-faces/` JSON and NumPy
+  `.npy` files, so existing libraries open without migration.
 
-![Review: one group of faces at a time, with the best match ready to accept](docs/screenshots/review.png)
+## Requirements
 
-| | |
-| --- | --- |
-| ![Home: how much of the library is named, and what to do next](docs/screenshots/home.png) | ![A person's page: photos by decade with their age in each, and close family](docs/screenshots/person.png) |
-| ![Family tree built from the people you name](docs/screenshots/family-tree.png) | ![Timeline: photos dated from captions and the ages of the people in them](docs/screenshots/timeline.png) |
+- [Blood](https://github.com/anomalyco/blood) `0.0.26` and Clang 16+
+- Optional for live face ML inference: ONNX Runtime shared library (`brew install onnxruntime`, or
+  point `$ONNXRUNTIME_LIB` at `libonnxruntime.dylib` / `.so`) and ONNX models in
+  `~/.insightface/models/` (or `$FAMILY_FACES_MODELS_DIR`):
+  - `det_10g.onnx`, `w600k_r50.onnx`, `genderage.onnx`, `2d106det.onnx` (`buffalo_l`)
+  - Optional: `adaface_ir101_webface12m.onnx`, `mivolo_v2.onnx`
+- Optional system CLI tools for extra formats/exports: `jpegtran` & `exiftool` (lossless rotation),
+  `sips` / `djxl` (HEIC/JXL conversion), `ffmpeg` (morph MP4 video encoding).
 
-<sub>To keep my own family's photos private, these screenshots show a made-up family I drew with the CC0
-[Notionists](https://www.dicebear.com/styles/notionists/) avatars. [tools/demo-library](tools/demo-library) rebuilds it.</sub>
-
-## Install
-
-You need [uv](https://docs.astral.sh/uv/) and Python 3.12 or newer.
+## Build & Start
 
 ```bash
-git clone https://github.com/joshua-lawrence/family-faces
-cd family-faces
-uv sync
+blood build ff.app.main -o family-faces
+./family-faces --library ~/Pictures/Family
 ```
 
-## Start
+On first launch, if `clusters.json` is missing and ONNX Runtime is available, Family Faces scans
+your album, groups the faces, builds the 2D face map, and opens the native desktop window. The
+library folder is saved in `~/.config/family-faces/config.json`, so subsequent runs only need:
 
 ```bash
-uv run python app.py --library ~/Pictures/Family
+./family-faces
 ```
 
-The first start looks through every photo in that folder and its subfolders (about a second per
-photo on a laptop), groups the faces, and opens the app at http://localhost:8765. The folder is
-remembered, so next time `uv run python app.py` is enough.
+Pass `--no-scan` to open the GUI immediately without scanning, or `--data /some/other/folder` to
+store `.family-faces` data elsewhere.
 
-Your photos are never moved or changed. What the app learns from them (faces, names, the tree,
-thumbnails) goes in `<library>/.family-faces`. Use `--data /some/other/folder` to keep it elsewhere.
-
-## Adding photos later
-
-1. Drop photos (JPG, PNG, TIFF, HEIC, WebP) into `<library>/Inbox`. Subfolders are fine.
-2. Press **Process new photos** in the app.
-3. Review them under **Imports**.
-
-Each import is filed under `Added photos/<date>/`. HEIC and TIFF are converted to JPEG with the
-originals kept, photos are turned upright, and exact duplicates are set aside.
-
-A photo can bring its own notes in a JSON file beside it, named `<photo file name>.json`:
-
-```json
-{
-  "caption": "Ann and Lee at the reunion",
-  "date": "1988",
-  "people": [
-    {"name": "Ann Ward", "familysearch_id": "ABCD-123", "box": [0.12, 0.20, 0.31, 0.48]},
-    {"name": "Lee Ward"}
-  ]
-}
-```
-
-`box` is the face as `[left, top, right, bottom]` fractions of the image. Face tags saved by Apple
-Photos, Lightroom or Picasa are read the same way.
-
-## Better matching (optional)
-
-`uv run python -m family_faces.pipeline.reembed` adds [AdaFace](https://github.com/mk-minchul/AdaFace) fingerprints
-alongside ArcFace. Download the IR-101 WebFace12M weights as
-`~/.insightface/models/adaface_ir101_webface12m.safetensors` first. Then regroup with `uv run python -m family_faces.pipeline.cluster`.
-
-On my own library of about 18,000 photos, I used `family_faces/pipeline/bakeoff.py` to measure how often a face's
-nearest named face is the right person. I split the albums into five blocks and only matched faces
-against other blocks, so a face can't be recognised from the same outfit on the next page.
-
-| Model | All faces | Children under 10 | Faces under 80 px |
-| --- | --- | --- | --- |
-| ArcFace (buffalo_l) | 97.2% | 87.8% | 85.4% |
-| ArcFace + AdaFace | 97.8% | 90.9% | 88.6% |
-
-## Other tools
+## CLI Commands
 
 | Command | What it does |
 | --- | --- |
-| `uv run python -m family_faces.pipeline.cluster [threshold]` | Regroup faces (default 0.65; lower is stricter). Names are kept. |
-| `uv run python -m family_faces.export` | Copy each person's photos to `<library>/_by_person/<Name>/` as hard links, plus a CSV. |
-| `uv run python -m family_faces.pipeline.map` | Lay out every face on a map of look-alikes for the Map tab. |
-| `uv run python -m family_faces.pipeline.attrs` then `-m family_faces.pipeline.age` | Aligned portraits and age estimates for the Portraits tab. |
-| `uv run python -m family_faces.pipeline.orient` then `-m family_faces.pipeline.rotate --apply` | Find and fix sideways photos losslessly, keeping the originals. |
+| `./family-faces [--library DIR] [--no-scan]` | Launch the native desktop GUI. |
+| `./family-faces scan` | Detect & embed new photos, cluster faces, and build the 2D UMAP map. |
+| `./family-faces embed` | Detect faces and compute 512-d ArcFace embeddings via ONNX Runtime. |
+| `./family-faces cluster [threshold] [--only-unnamed]` | Regroup faces (default `0.55`; names are kept). |
+| `./family-faces map` | Project face embeddings to 2D with native UMAP and generate `atlas.jpg`. |
+| `./family-faces attrs` / `age` | Compute portrait quality metrics and estimate ages (`genderage` / `mivolo_v2`). |
+| `./family-faces orient [--apply]` / `rotate [--apply]` | Detect sideways photos and optionally rotate losslessly on disk. |
+| `./family-faces reembed` | Re-embed aligned faces with AdaFace and build 1024-d 50/50 embeddings. |
+| `./family-faces bakeoff` | Run 5-fold album-block cross-validation accuracy evaluation. |
+| `./family-faces import-inbox` | Convert and import photos waiting in `<library>/Inbox`. |
+| `./family-faces export` | Create `<library>/_by_person/<Name>/` hard links and `people_in_photos.csv`. |
+| `./family-faces gedcom [OUT.ged]` | Export `tree.json` to GEDCOM 5.5.1 (stdout or file path). |
+| `./family-faces status` | Show library counts and ONNX Runtime availability. |
 
-## Settings
+## Adding photos later
 
-`~/.config/family-faces/config.json` (or the file named by `FAMILY_FACES_CONFIG`):
+1. Drop photos (JPG, PNG, TIFF, HEIC, JXL, WebP) into `<library>/Inbox`. Subfolders are fine.
+2. Click **Process new photos** in the app, or run `./family-faces import-inbox`.
+3. Review them under **Imports**.
+
+Sidecar `<photo>.json` metadata files and XMP/MWG region tags saved by Apple Photos, Lightroom, or
+Picasa are read automatically during import.
+
+## Workspace Layout
+
+- [`workspace.blood`](workspace.blood) — 6-package Blood workspace:
+  - [`pkg/ff.core`](pkg/ff.core) — Config, library I/O, pure-Blood `.npy` v1/v2 reader/writer,
+    EXIF/XMP parsing, people/tree/GEDCOM 5.5.1, gallery queries, `_by_person/` export, structural
+    diff/undo/redo history, and photo remove/restore.
+  - [`pkg/ff.fs`](pkg/ff.fs) — FamilySearch hints, maternal/paternal matching scope, region-to-face
+    tag mapping, unlinked-person cleanup, and upload/memory-tag helpers.
+  - [`pkg/ff.ml`](pkg/ff.ml) — Linear algebra, Umeyama/LMedS alignment, exact $O(N^2)$ NN-chain
+    UPGMA clustering, face similarity across age windows, suggestions, anomaly checks, duplicate
+    detection, Bayesian photo dating, search, UMAP 2D projection, Delaunay morphing, and CIELAB
+    composites.
+  - [`pkg/ff.ort`](pkg/ff.ort) — Dynamic `libonnxruntime` C FFI shim (`csrc/ort_shim.c`), SCRFD /
+    ArcFace / AdaFace / GenderAge / 2d106det / MiVOLO pipelines, orientation detection, bakeoff, and
+    Inbox import orchestration.
+  - [`pkg/ff.ui`](pkg/ff.ui) — Native desktop GUI on `pkg/ui` + `ui.app.Runner` implementing all 5
+    sections, 19 routes/sub-views, Photo Viewer, Command Palette, lazy GPU texture upload, and
+    Light/Dark palettes.
+  - [`app`](app) — Unified CLI and desktop app entry point (`ff.app.main`).
+
+## Settings & Optional FamilySearch Integration
+
+Settings live in `~/.config/family-faces/config.json` (override with `FAMILY_FACES_CONFIG`,
+`FAMILY_FACES_LIBRARY`, `FAMILY_FACES_DATA`):
 
 ```json
 {
@@ -118,72 +112,20 @@ against other blocks, so a face can't be recognised from the same outfit on the 
 }
 ```
 
-`FAMILY_FACES_LIBRARY` and `FAMILY_FACES_DATA` override the file. `home_person` is where the
-family tree opens.
+Optional FamilySearch tag import and upload stay disabled unless you provide external Node scripts
+under `"familysearch": {"connection_script": "...", "upload_script": "..."}`.
 
-### FamilySearch (optional)
-
-FamilySearch is where the rest of my family's knowledge lives, so the app connects to it in both
-directions.
-
-- **From FamilySearch into the app.** It imports face tags from FamilySearch Memories. Each tag
-  links a face box to a person's tree ID, so a relative's tag gives me a known face with a name and
-  a place in the tree, without any guessing. It can also bring in the tree around those people.
-- **From the app back to FamilySearch.** I can upload album photos as new Memories, or add tags to
-  a Memory that is already there, with the people I have named. Only the faces I pick become tags.
-
-Together these turn unknown faces into known people. A face nobody in my house recognizes can match
-a face a cousin tagged on FamilySearch years ago. The person's page has a "Find more" tab that
-searches my albums for faces like that person's, and it can be limited to my mother's or father's
-side of the tree so a match lands in the right branch. Going the other way, once I upload a photo
-with the people I do know tagged, relatives working on that branch can see it and add the ones I
-don't. Suggestions are never applied on their own: I still accept each name.
-
-The sync ships in [familysearch-bridge](familysearch-bridge), a small local server built on Jonathan
-Reiss's MIT-licensed [familysearch-mcp](https://github.com/JonathanReiss15/familysearch-mcp). It signs
-in with your own browser session, so there is no API key, and the session stays in
-`~/.familysearch-mcp/` on your computer, outside the app and this repository. To turn it on:
+## Development & Verification
 
 ```bash
-cd familysearch-bridge
-npm install && npm run build
-npm run login
+blood check
+blood test
+blood lint
+blood build ff.app.main -o family-faces
 ```
 
-The app finds the built bridge by itself. The bridge's [README](familysearch-bridge/README.md) lists
-the scripts for each direction: syncing the tree, downloading Memories, reading tags and uploading.
+## Licenses
 
-## Model licenses
-
-The code is MIT licensed. The face models are not part of this repository and have their own terms:
-InsightFace's pretrained models (buffalo_l) are released for non-commercial research use, and
-AdaFace weights follow their own license. Check those terms before using this in anything
-commercial.
-
-## Project layout
-
-```
-app.py                  Start here: picks the library, finds faces the first time, opens the app
-family_faces/
-  config.py             Where the library and the app's data live; optional integrations
-  library.py            The photo library: scanning, captions, the Inbox
-  people.py, tree.py    Who is who, and how they are related
-  serve.py              The local web server (http://localhost:8765)
-  api/                  One module per group of endpoints, loaded by serve.py
-  pipeline/             Finding faces: detection, fingerprints, ages, grouping, the face map, Inbox imports
-  familysearch/         FamilySearch tag import, tree merge, hints and uploads (Python side)
-  web/                  The interface: review.html plus the scripts and styles it loads
-  export.py, portraits.py, morph.py, photo_gallery.py, people_filters.py, family.py
-familysearch-bridge/    The two-way FamilySearch sync: a local MCP server with browser sign-in
-tests/                  Python unittest and Node tests
-docs/                   Design notes and README screenshots
-tools/demo-library/     Builds the made-up family used in the screenshots
-```
-
-## Development
-
-```bash
-uv run python -m unittest discover -s tests
-for f in tests/*.mjs; do node "$f"; done
-(cd familysearch-bridge && npm test)
-```
+The code is MIT licensed (see [`LICENSE`](LICENSE)). ONNX Runtime C API header
+(`pkg/ff.ort/csrc/onnxruntime_c_api.h`) is MIT licensed (Microsoft Corporation). Pretrained face
+models are not bundled in this repository and retain their respective upstream licenses.

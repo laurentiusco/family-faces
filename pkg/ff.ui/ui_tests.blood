@@ -1,0 +1,196 @@
+namespace ff.ui
+
+// Headless UI rendering + full state reducer tests (parity with `tests/*.mjs`).
+
+priv fn seed_ui_test_library(root: str) -> ff.core.AppConfig needs { std.sys.Fs, std.sys.Clock } fails { ff.core.Error, std.sys.IoError } {
+    let data = std.path.join(root, ".family-faces")
+    std.sys.Fs.make_dir_all(data)?
+    let cfg = ff.core.AppConfig {
+        app_dir: root.clone(),
+        config_path: std.path.join(root, "settings.json"),
+        library: root.clone(),
+        data: data.clone(),
+        configured: true,
+        legacy: false,
+        album_name: "Test Family",
+        home_person: "Alice Smith",
+        models_dir: std.path.join(data, "models"),
+        fs_connection_script: "",
+        fs_upload_script: "",
+        fs_enabled: false,
+        rotate_skip: [],
+    }
+
+    let photos: Vec<ff.core.PhotoRecord> = [
+        ff.core.PhotoRecord { path: "pic1.jpg", caption: "Alice and Bob 1985", date: "1985", date_source: "manual", batch: "2026-01" },
+        ff.core.PhotoRecord { path: "pic2.jpg", caption: "Carol reunion", date: "1992", date_source: "manual", batch: "2026-01" },
+    ]
+    ff.core.save_photos(data.clone(), photos.view_of())?
+
+    let faces: Vec<ff.core.FaceRecord> = [
+        ff.core.FaceRecord { id: 0, photo: "pic1.jpg", bbox: [100.0, 100.0, 220.0, 220.0], score: 0.99 },
+        ff.core.FaceRecord { id: 1, photo: "pic1.jpg", bbox: [300.0, 100.0, 420.0, 220.0], score: 0.98 },
+        ff.core.FaceRecord { id: 2, photo: "pic1.jpg", bbox: [500.0, 100.0, 620.0, 220.0], score: 0.95 },
+        ff.core.FaceRecord { id: 3, photo: "pic2.jpg", bbox: [120.0, 120.0, 240.0, 240.0], score: 0.97 },
+    ]
+    ff.core.save_faces(data.clone(), faces.view_of())?
+
+    // 4 unit embeddings in 512-d space
+    let edata = Vec.filled<f32>(4 * 512, 0.0f32)
+    edata[0 * 512 + 0] = 1.0f32
+    edata[1 * 512 + 1] = 1.0f32
+    edata[2 * 512 + 2] = 1.0f32
+    edata[3 * 512 + 0] = 0.95f32
+    edata[3 * 512 + 1] = 0.31225f32
+    let embs = ff.core.Float32Matrix { rows: 4, cols: 512, data: move edata }
+    ff.core.save_embeddings(std.path.join(data, "embeddings.npy"), embs)?
+
+    let attrs: Map<str, ff.core.FaceAttr> = Map.new()
+    attrs.insert("0", ff.core.FaceAttr { has_age: true, age: 30.0, sex: "F", frontal: true, sharp: 120.0, bright: 130.0, contrast: 40.0 })
+    attrs.insert("1", ff.core.FaceAttr { has_age: true, age: 32.0, sex: "M", frontal: true, sharp: 110.0, bright: 125.0, contrast: 38.0 })
+    attrs.insert("2", ff.core.FaceAttr { has_age: true, age: 28.0, sex: "M", frontal: true, sharp: 100.0, bright: 120.0, contrast: 35.0 })
+    attrs.insert("3", ff.core.FaceAttr { has_age: true, age: 35.0, sex: "F", frontal: true, sharp: 115.0, bright: 128.0, contrast: 39.0 })
+    ff.core.save_attrs(data.clone(), attrs)?
+
+    let labels = ff.core.LabelsDoc {}
+    labels.names.insert("0", "Alice Smith")
+    ff.core.save_labels(data.clone(), labels)?
+
+    let tree = ff.core.TreeDoc {}
+    tree.people.insert("Alice Smith", ff.core.TreePerson { born: "1955", sex: "F" })
+    tree.people.insert("Bob Smith", ff.core.TreePerson { born: "1953", sex: "M" })
+    tree.people.insert("Grandma Smith", ff.core.TreePerson { born: "1925", sex: "F" })
+    tree.people.insert("Great-Grandma", ff.core.TreePerson { born: "1898", sex: "F" })
+    tree.parents.push(("Grandma Smith", "Alice Smith"))
+    tree.parents.push(("Great-Grandma", "Grandma Smith"))
+    tree.partners.push(("Alice Smith", "Bob Smith"))
+    ff.core.save_tree(data.clone(), tree)?
+
+    let clusters = ff.core.ClustersDoc {
+        threshold: 0.55,
+        clusters: [ff.core.ClusterEntry { id: 0, faces: [1, 2], photos: 1 }],
+    }
+    ff.core.save_clusters(std.path.join(data, "clusters.json"), clusters)?
+    cfg
+}
+
+test "face similarity window clamping parity" {
+    let st = FaceSimState { age_start: 119, window_span: 10 }
+    normalize_face_sim(mut st)
+    let (lo, hi) = face_sim_window_bounds(st.clone())
+    assert lo == 111 && hi == 120
+
+    st.window_span = 121
+    normalize_face_sim(mut st)
+    let (lo2, hi2) = face_sim_window_bounds(st)
+    assert lo2 == 0 && hi2 == 120
+}
+
+test "tree nearby visibility and generation expansion parity" {
+    let tree = ff.core.TreeDoc {}
+    tree.people.insert("Alice", ff.core.TreePerson {})
+    tree.people.insert("Mom", ff.core.TreePerson {})
+    tree.people.insert("Grandma", ff.core.TreePerson {})
+    tree.people.insert("Husband", ff.core.TreePerson {})
+    tree.parents.push(("Mom", "Alice"))
+    tree.parents.push(("Grandma", "Mom"))
+    tree.partners.push(("Alice", "Husband"))
+
+    let tv = TreeViewState { branch_root: "Alice" }
+    let v1 = tree_visible_names(tree.clone(), tv.clone())
+    assert v1.contains("Alice")
+    assert v1.contains("Mom")
+    assert v1.contains("Husband")
+    assert !v1.contains("Grandma")
+
+    tv.expanded_up.insert("Mom", 1)
+    let v2 = tree_visible_names(tree, tv)
+    assert v2.contains("Grandma")
+}
+
+test "viewer nobody else keeps named faces and supports undo redo" {
+    provide { std.sys.Host, ff.ort.OrtEngine.Mock } {
+        let tmp = std.r#test.TempDir.with_prefix("ff-ui-viewer-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let cfg = seed_ui_test_library(tmp.path())?
+
+        let s = init_app_state(cfg)
+        let cmds = ui.Cmds<Msg>.new()
+        update_app(mut s, .OpenPhoto { path: "pic1.jpg" }, mut cmds)
+        assert s.viewer.open
+
+        // Face 0 is already Alice Smith; faces 1 & 2 are unnamed.
+        // Nobody else must ignore ONLY faces 1 & 2 and keep face 0 as Alice Smith.
+        update_app(mut s, .ViewerNobodyElse, mut cmds)
+        assert (s.labels.names.get_cloned("0") ?? "") == "Alice Smith"
+        assert (s.labels.names.get_cloned("1") ?? "") == "_ignore"
+        assert (s.labels.names.get_cloned("2") ?? "") == "_ignore"
+        assert s.toast_can_undo
+
+        // Undo restores faces 1 & 2 to unnamed while keeping face 0 named
+        update_app(mut s, .UndoLast, mut cmds)
+        assert (s.labels.names.get_cloned("0") ?? "") == "Alice Smith"
+        assert !s.labels.names.contains("1")
+        assert !s.labels.names.contains("2")
+
+        // Redo reapplies _ignore to faces 1 & 2
+        update_app(mut s, .RedoLast, mut cmds)
+        assert (s.labels.names.get_cloned("1") ?? "") == "_ignore"
+        assert (s.labels.names.get_cloned("2") ?? "") == "_ignore"
+    }
+}
+
+test "headless UI renders all 19 routes and overlays cleanly" {
+    provide { std.sys.Host, ff.ort.OrtEngine.Mock } {
+        let tmp = std.r#test.TempDir.with_prefix("ff-ui-render-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let cfg = seed_ui_test_library(tmp.path())?
+
+        let s = init_app_state(cfg)
+        let cmds = ui.Cmds<Msg>.new()
+        let scene = ui.Scene<Msg>.open(2048, 1320.0, 860.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        let routes: Vec<Route> = [
+            .Home,
+            .Suggest,
+            .Groups,
+            .Leftovers,
+            .Check,
+            .People,
+            .PersonDetail { name: "Alice Smith" },
+            .PossibleDuplicates,
+            .IgnoredFaces,
+            .Portraits,
+            .PersonPortraits { name: "Alice Smith" },
+            .FaceSimilarity,
+            .Gallery,
+            .Timeline,
+            .Map,
+            .FamilyTree,
+            .Imports,
+            .ImportBatch { batch: "2026-01" },
+            .History,
+        ]
+
+        for rt in move routes {
+            update_app(mut s, .Navigate { route: move rt }, mut cmds)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut shell, text) { st, mut v => draw_app(st, mut v) }
+        }
+
+        // Also render Photo Viewer, Command Palette, Shortcuts, Selection Bar, and Dark Mode
+        update_app(mut s, .ToggleTheme, mut cmds)
+        update_app(mut s, .OpenPhoto { path: "pic1.jpg" }, mut cmds)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, text) { st, mut v => draw_app(st, mut v) }
+
+        update_app(mut s, .ClosePhoto, mut cmds)
+        update_app(mut s, .OpenPalette, mut cmds)
+        update_app(mut s, .SetPaletteQuery { text: "Alice" }, mut cmds)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, text) { st, mut v => draw_app(st, mut v) }
+        assert s.dark_mode
+    }
+}

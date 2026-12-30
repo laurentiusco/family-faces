@@ -1,0 +1,195 @@
+namespace ff.core
+
+// Photo gallery filtering, pagination, and EXIF-transposed cached JPEG thumbnails
+// (parity with `photo_gallery.py`).
+
+pub struct GalleryPhotoRow {
+    pub path: str
+    pub caption: str
+    pub date: str
+    pub source: str
+    pub people: Vec<str>
+}
+
+pub struct GalleryQuery {
+    pub selected: Vec<str> = []
+    pub mode: str = "and"
+    pub source: str = "all"
+    pub offset: i64 = 0
+    pub limit: i64 = 60
+}
+
+pub struct GalleryResult {
+    pub photos: Vec<GalleryPhotoRow>
+    pub total: u64
+    pub offset: u64
+    pub limit: u64
+    pub mode: str
+    pub source: str
+    pub selected: Vec<str>
+    pub people: Map<str, u64>
+    pub total_library_photos: u64
+}
+
+pub fn query_gallery(
+    photos: [PhotoRecord],
+    faces: [FaceRecord],
+    names: Map<str, str>,
+    associations: Map<str, Vec<str>>,
+    query: GalleryQuery,
+) -> GalleryResult fails { Error } {
+    if query.mode != "and" && query.mode != "or" {
+        fail .Invalid { message: "invalid mode: ${query.mode}" }
+    }
+    if query.source != "all" && query.source != "album" && query.source != "familysearch" {
+        fail .Invalid { message: "invalid source: ${query.source}" }
+    }
+    if query.limit < 1 || query.limit > 120 {
+        fail .Invalid { message: "limit out of range: ${query.limit}" }
+    }
+    if query.offset < 0 {
+        fail .Invalid { message: "offset must be >= 0" }
+    }
+    if query.selected.len() > 100 {
+        fail .Invalid { message: "too many selected people" }
+    }
+
+    let people_by_photo: Map<str, Set<str>> = Map.new()
+    for f in faces {
+        let fid = "${f.id}"
+        if names.get_view(fid) is .Some(n) {
+            let ns = n.to_owned()
+            if !ns.is_empty() && ns != "_ignore" {
+                let s = people_by_photo.get_cloned(f.photo) ?? Set.new()
+                s.insert(move ns)
+                people_by_photo.insert(f.photo.clone(), move s)
+            }
+        }
+    }
+    for name in associations.keys_view() {
+        if name.is_empty() || name == "_ignore" { continue }
+        if associations.get_view(name) is .Some(linked) {
+            for ppath in linked {
+                let s = people_by_photo.get_cloned(ppath) ?? Set.new()
+                s.insert(name.clone())
+                people_by_photo.insert(ppath.clone(), move s)
+            }
+        }
+    }
+
+    let chosen_set: Set<str> = Set.new()
+    for s in query.selected { chosen_set.insert(s.clone()) }
+    let chosen_sorted: Vec<str> = []
+    for s in chosen_set.items_view() { chosen_sorted.push(s.clone()) }
+    chosen_sorted.sort()
+
+    let counts: Map<str, u64> = Map.new()
+    let rows: Vec<GalleryPhotoRow> = []
+
+    for photo in photos {
+        let is_fs = photo.is_familysearch()
+        if query.source == "album" && is_fs { continue }
+        if query.source == "familysearch" && !is_fs { continue }
+
+        let pset = people_by_photo.get_cloned(photo.path) ?? Set.new()
+        for nm in pset.items_view() {
+            let prev = counts.get_cloned(nm) ?? 0
+            counts.insert(nm.clone(), prev + 1)
+        }
+
+        if chosen_set.len() > 0 {
+            let matched = if query.mode == "and" {
+                let all_in = true
+                for c in chosen_set.items_view() {
+                    if !pset.contains(c) { all_in = false; break }
+                }
+                all_in
+            } else {
+                let any_in = false
+                for c in chosen_set.items_view() {
+                    if pset.contains(c) { any_in = true; break }
+                }
+                any_in
+            }
+            if !matched { continue }
+        }
+
+        let ppl: Vec<str> = []
+        for nm in pset.items_view() { ppl.push(nm.clone()) }
+        ppl.sort()
+        rows.push(GalleryPhotoRow {
+            path: photo.path.clone(),
+            caption: photo.caption.clone(),
+            date: photo.date.clone(),
+            source: if is_fs { "FamilySearch" } else { "Album" },
+            people: move ppl,
+        })
+    }
+
+    let total = rows.len()
+    let off = query.offset.to_u64()
+    let lim = query.limit.to_u64()
+    let page: Vec<GalleryPhotoRow> = []
+    if off < total {
+        let end = std.num.min(off + lim, total)
+        for i in off..end {
+            page.push(rows[i].clone())
+        }
+    }
+
+    let sorted_names: Vec<str> = []
+    for k in counts.keys_view() { sorted_names.push(k.clone()) }
+    sorted_names.sort()
+    let sorted_counts: Map<str, u64> = Map.new()
+    for k in sorted_names {
+        if counts.get_cloned(k) is .Some(v) {
+            sorted_counts.insert(k.clone(), v)
+        }
+    }
+
+    GalleryResult {
+        photos: move page,
+        total,
+        offset: off,
+        limit: lim,
+        mode: query.mode.clone(),
+        source: query.source.clone(),
+        selected: move chosen_sorted,
+        people: move sorted_counts,
+        total_library_photos: photos.len(),
+    }
+}
+
+/// Generate or return a cached `<= 800x800` EXIF-upright JPEG thumbnail for a gallery photo.
+/// Never modifies the original photo and refuses paths escaping `root`.
+pub fn gallery_thumbnail(photo: PhotoRecord, root: str, cache_dir: str) -> str needs { std.sys.Fs } fails { Error } {
+    let rel = if !photo.preview_path.is_empty() { photo.preview_path } else { photo.path }
+    let full = safe_abspath(root, rel) catch {
+        _ => fail .Invalid { message: "The photo is outside the album." },
+    }
+    let st = std.sys.Fs.stat(full) catch { e => fail io_err(e) }
+    let key_input = "${full}:${st.modified.ns}:${st.len}:gallery-v1"
+    let key = sha256_hex(std.bytes.of_str(key_input))
+    std.sys.Fs.make_dir_all(cache_dir) catch { e => fail io_err(e) }
+    let target = std.path.join(cache_dir, "${key}.jpg")
+    if (std.sys.Fs.exists(target) catch { std.sys.IoError { .. } => false }) {
+        return target
+    }
+
+    let raw = std.sys.Fs.read(full) catch { e => fail io_err(e) }
+    let img = decode_upright_image(raw)?
+    let resized = if img.w > 800u32 || img.h > 800u32 {
+        let wf = img.w.to_f64()
+        let hf = img.h.to_f64()
+        let scale = std.num.min(800.0 / wf, 800.0 / hf)
+        let nw = std.num.max(1, std.f64.round(wf * scale).to_i64()).to_u32()
+        let nh = std.num.max(1, std.f64.round(hf * scale).to_i64()).to_u32()
+        image.resample(img, nw, nh, .Lanczos) catch { e => fail img_err(e) }
+    } else {
+        img
+    }
+    let flat = image.flatten_rgba(resized, 0xFFFFFFu32) catch { e => fail img_err(e) }
+    let jpeg = image.jpeg_encode_420(flat, 85u32) catch { e => fail img_err(e) }
+    std.sys.Fs.write_atomic(target, jpeg) catch { e => fail io_err(e) }
+    target
+}

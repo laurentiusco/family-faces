@@ -1,0 +1,1066 @@
+namespace ff.core
+
+// Change history journal (`history.jsonl`), structural diff/compose/revert algebra,
+// conflict & dangling-tree checks, and rolling snapshots (parity with `api_history.py`).
+
+pub struct DiffPair {
+    pub has_before: bool = false
+    pub before: std.json.Value = .Null
+    pub has_after: bool = false
+    pub after: std.json.Value = .Null
+    pub has_index: bool = false
+    pub index: u64 = 0
+}
+
+pub enum KeyDiff {
+    Val { pair: DiffPair }
+    Dict { entries: Map<str, DiffPair> }
+    List { add: Vec<std.json.Value>, remove: Vec<(u64, std.json.Value)> }
+}
+
+pub struct PhotosDiff {
+    pub records: Map<str, KeyDiff> = Map.new()
+    pub added: Vec<str> = []
+    pub removed: Vec<str> = []
+}
+
+pub fn PhotosDiff.is_empty(d: PhotosDiff) -> bool {
+    d.records.len() == 0 && d.added.is_empty() && d.removed.is_empty()
+}
+
+pub struct HistoryEntry {
+    pub id: i64
+    pub time: str
+    pub kind: str        // "change" | "undo" | "redo"
+    pub action: str
+    pub base: str = ""
+    pub undoes: Option<i64> = .None
+    pub undoable: bool = true
+    pub note: str = ""
+    pub counts: Map<str, i64> = Map.new()
+    pub faces: Vec<i64> = []
+    pub changes: Map<str, std.json.Value> = Map.new()
+}
+
+pub struct UndoResult {
+    pub ok: bool
+    pub nothing: bool = false
+    pub message: str = ""
+    pub undone_id: i64 = 0
+    pub entry_id: i64 = 0
+    pub changed_kinds: Vec<str> = []
+}
+
+/// Canonical JSON key for comparing list elements independent of object key ordering.
+pub fn canonical_json_key(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let pairs: Vec<(str, str)> = []
+            for i in 0..keys.len() {
+                pairs.push((keys[i].clone(), canonical_json_key(values[i].clone())))
+            }
+            pairs.sort_by { a, b => a.0.cmp(b.0) }
+            let out = std.bytes.Bytes.new()
+            out.push_byte('{')
+            for i in 0..pairs.len() {
+                if i > 0 { out.push_byte(',') }
+                push_json_str(mut out, pairs[i].0)
+                out.push_byte(':')
+                out.push_str(pairs[i].1)
+            }
+            out.push_byte('}')
+            out.to_str() ?? "{}"
+        },
+        .List { items } => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(canonical_json_key(items[i].clone()))
+            }
+            out.push_byte(']')
+            out.to_str() ?? "[]"
+        },
+        _ => v.encode(),
+    }
+}
+
+pub fn json_same(a: std.json.Value, b: std.json.Value) -> bool {
+    canonical_json_key(a) == canonical_json_key(b)
+}
+
+priv fn obj_to_ordered(v: std.json.Value) -> (Vec<str>, Map<str, std.json.Value>, Map<str, u64>) {
+    let order: Vec<str> = []
+    let map: Map<str, std.json.Value> = Map.new()
+    let idx: Map<str, u64> = Map.new()
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if !map.contains(k) {
+                    order.push(k.clone())
+                    idx.insert(k.clone(), order.len() - 1)
+                }
+                map.insert(move k, values[i].clone())
+            }
+        },
+        _ => {},
+    }
+    (order, map, idx)
+}
+
+priv fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() { out.push(items[i].clone()) }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn make_json_object(keys: [str], values: [std.json.Value]) -> std.json.Value {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..keys.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, keys[i])
+        out.push_byte(':')
+        out.push_str(values[i].encode())
+    }
+    out.push_byte('}')
+    let s = out.to_str() ?? "{}"
+    std.json.Value.parse(s) ?? .Null
+}
+
+priv fn make_json_array(items: [std.json.Value]) -> std.json.Value {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(items[i].encode())
+    }
+    out.push_byte(']')
+    let s = out.to_str() ?? "[]"
+    std.json.Value.parse(s) ?? .Null
+}
+
+priv fn encode_pair_value(p: DiffPair) -> std.json.Value {
+    let ks: Vec<str> = []
+    let vs: Vec<std.json.Value> = []
+    if p.has_before {
+        ks.push("b")
+        vs.push(p.before.clone())
+    }
+    if p.has_after {
+        ks.push("a")
+        vs.push(p.after.clone())
+    }
+    if p.has_index && p.has_before && !p.has_after {
+        ks.push("i")
+        vs.push(std.json.Value.from_u64(p.index))
+    }
+    make_json_object(ks.view_of(), vs.view_of())
+}
+
+priv fn parse_pair_value(v: std.json.Value) -> DiffPair {
+    let has_b = v.get_view("b").is_some()
+    let b: std.json.Value = if v.get_view("b") is .Some(bv) { bv.to_owned() } else { .Null }
+    let has_a = v.get_view("a").is_some()
+    let a: std.json.Value = if v.get_view("a") is .Some(av) { av.to_owned() } else { .Null }
+    let has_i = false
+    let idx: u64 = 0
+    if v.get_view("i") is .Some(iv) {
+        if iv.as_u64() is .Some(n) { has_i = true; idx = n }
+    }
+    DiffPair { has_before: has_b, before: b, has_after: has_a, after: a, has_index: has_i, index: idx }
+}
+
+/// Structural diff between two JSON object documents (exact parity with `api_history.diff_docs`).
+pub fn diff_docs(before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    let (_, bm, bidx) = obj_to_ordered(before)
+    let (_, am, _) = obj_to_ordered(after)
+    let all_keys: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for k in bm.keys_view() {
+        if !seen.contains(k) { seen.insert(k.clone()); all_keys.push(k.clone()) }
+    }
+    for k in am.keys_view() {
+        if !seen.contains(k) { seen.insert(k.clone()); all_keys.push(k.clone()) }
+    }
+    all_keys.sort()
+
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+
+    for k in all_keys {
+        let bv_opt = bm.get_cloned(k)
+        let av_opt = am.get_cloned(k)
+        match (bv_opt, av_opt) {
+            (.Some(bv), .Some(av)) => {
+                if json_same(bv.clone(), av.clone()) { continue }
+                if bv.is_object() && av.is_object() {
+                    let (_, sbm, sbidx) = obj_to_ordered(bv)
+                    let (_, sam, _) = obj_to_ordered(av)
+                    let sks: Vec<str> = []
+                    let sseen: Set<str> = Set.new()
+                    for sk in sbm.keys_view() { if !sseen.contains(sk) { sseen.insert(sk.clone()); sks.push(sk.clone()) } }
+                    for sk in sam.keys_view() { if !sseen.contains(sk) { sseen.insert(sk.clone()); sks.push(sk.clone()) } }
+                    sks.sort()
+                    let dks: Vec<str> = []
+                    let dvs: Vec<std.json.Value> = []
+                    for sk in sks {
+                        let sb = sbm.get_cloned(sk)
+                        let sa = sam.get_cloned(sk)
+                        match (sb, sa) {
+                            (.Some(x), .Some(y)) => {
+                                if !json_same(x.clone(), y.clone()) {
+                                    dks.push(sk.clone())
+                                    dvs.push(encode_pair_value(DiffPair { has_before: true, before: x, has_after: true, after: y }))
+                                }
+                            },
+                            (.Some(x), .None) => {
+                                let pos = sbidx.get_cloned(sk) ?? 0
+                                dks.push(sk.clone())
+                                dvs.push(encode_pair_value(DiffPair { has_before: true, before: x, has_after: false, has_index: true, index: pos }))
+                            },
+                            (.None, .Some(y)) => {
+                                dks.push(sk.clone())
+                                dvs.push(encode_pair_value(DiffPair { has_before: false, has_after: true, after: y }))
+                            },
+                            (.None, .None) => {},
+                        }
+                    }
+                    if !dks.is_empty() {
+                        out_keys.push(k.clone())
+                        out_vals.push(make_json_object(["d"], [make_json_object(dks.view_of(), dvs.view_of())]))
+                    }
+                } else if bv.is_array() && av.is_array() {
+                    let bl = list_items(bv)
+                    let al = list_items(av)
+                    let bkeys: Map<str, (u64, std.json.Value)> = Map.new()
+                    for i in 0..bl.len() {
+                        let ck = canonical_json_key(bl[i].clone())
+                        if !bkeys.contains(ck) { bkeys.insert(move ck, (i, bl[i].clone())) }
+                    }
+                    let akeys: Map<str, std.json.Value> = Map.new()
+                    let aorder: Vec<str> = []
+                    for i in 0..al.len() {
+                        let ck = canonical_json_key(al[i].clone())
+                        if !akeys.contains(ck) {
+                            aorder.push(ck.clone())
+                            akeys.insert(move ck, al[i].clone())
+                        }
+                    }
+                    let adds: Vec<std.json.Value> = []
+                    for ck in aorder {
+                        if !bkeys.contains(ck) {
+                            if akeys.get_cloned(ck) is .Some(item) { adds.push(move item) }
+                        }
+                    }
+                    let removes: Vec<std.json.Value> = []
+                    for i in 0..bl.len() {
+                        let ck = canonical_json_key(bl[i].clone())
+                        if !akeys.contains(ck) {
+                            if bkeys.get_view(ck) is .Some(info) {
+                                if info.0 == i {
+                                    removes.push(make_json_array([std.json.Value.from_u64(i), bl[i].clone()]))
+                                }
+                            }
+                        }
+                    }
+                    if !adds.is_empty() || !removes.is_empty() {
+                        let lobj = make_json_object(["add", "remove"], [make_json_array(adds.view_of()), make_json_array(removes.view_of())])
+                        out_keys.push(k.clone())
+                        out_vals.push(make_json_object(["l"], [move lobj]))
+                    }
+                } else {
+                    out_keys.push(k.clone())
+                    out_vals.push(make_json_object(["v"], [encode_pair_value(DiffPair { has_before: true, before: bv, has_after: true, after: av })]))
+                }
+            },
+            (.Some(bv), .None) => {
+                let pos = bidx.get_cloned(k) ?? 0
+                out_keys.push(k.clone())
+                out_vals.push(make_json_object(["v"], [encode_pair_value(DiffPair { has_before: true, before: bv, has_after: false, has_index: true, index: pos })]))
+            },
+            (.None, .Some(av)) => {
+                out_keys.push(k.clone())
+                out_vals.push(make_json_object(["v"], [encode_pair_value(DiffPair { has_before: false, has_after: true, after: av })]))
+            },
+            (.None, .None) => {},
+        }
+    }
+    make_json_object(out_keys.view_of(), out_vals.view_of())
+}
+
+/// Diff two `photos.json` arrays indexed by `"path"`.
+pub fn diff_photos_values(before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    let bm: Map<str, std.json.Value> = Map.new()
+    for item in list_items(before) {
+        let p = json_str_or(item, "path", "")
+        if !p.is_empty() { bm.insert(move p, item.clone()) }
+    }
+    let am: Map<str, std.json.Value> = Map.new()
+    for item in list_items(after) {
+        let p = json_str_or(item, "path", "")
+        if !p.is_empty() { am.insert(move p, item.clone()) }
+    }
+    let rec_ks: Vec<str> = []
+    let rec_vs: Vec<std.json.Value> = []
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+
+    for p in bm.keys_view() {
+        if am.get_cloned(p) is .Some(av) {
+            if bm.get_cloned(p) is .Some(bv) {
+                let d = diff_docs(bv, av)
+                if d.len() > 0 {
+                    rec_ks.push(p.clone())
+                    rec_vs.push(move d)
+                }
+            }
+        } else {
+            removed.push(p.clone())
+        }
+    }
+    for p in am.keys_view() {
+        if !bm.contains(p) { added.push(p.clone()) }
+    }
+    added.sort()
+    removed.sort()
+
+    let out_ks: Vec<str> = []
+    let out_vs: Vec<std.json.Value> = []
+    if !rec_ks.is_empty() {
+        out_ks.push("records")
+        out_vs.push(make_json_object(rec_ks.view_of(), rec_vs.view_of()))
+    }
+    if !added.is_empty() {
+        let avs: Vec<std.json.Value> = []
+        for s in added { avs.push(.Str { value: s.clone() }) }
+        out_ks.push("added")
+        out_vs.push(make_json_array(avs.view_of()))
+    }
+    if !removed.is_empty() {
+        let rvs: Vec<std.json.Value> = []
+        for s in removed { rvs.push(.Str { value: s.clone() }) }
+        out_ks.push("removed")
+        out_vs.push(make_json_array(rvs.view_of()))
+    }
+    make_json_object(out_ks.view_of(), out_vs.view_of())
+}
+
+priv fn reorder_object_keys(order: Vec<str>, map: Map<str, std.json.Value>, wanted: Vec<(u64, str)>) -> std.json.Value {
+    let want_set: Set<str> = Set.new()
+    for w in wanted { want_set.insert(w.1.clone()) }
+    let base: Vec<str> = []
+    for k in order {
+        if map.contains(k) && !want_set.contains(k) { base.push(k.clone()) }
+    }
+    let sorted_w = wanted.clone()
+    sorted_w.sort_by { a, b => a.0.cmp(b.0) }
+    for w in sorted_w {
+        if !map.contains(w.1) { continue }
+        let pos = std.num.min(w.0, base.len())
+        let next: Vec<str> = []
+        for i in 0..pos { next.push(base[i].clone()) }
+        next.push(w.1.clone())
+        for i in pos..base.len() { next.push(base[i].clone()) }
+        base = next
+    }
+    let vs: Vec<std.json.Value> = []
+    for k in base {
+        vs.push(map.get_cloned(k) ?? .Null)
+    }
+    make_json_object(base.view_of(), vs.view_of())
+}
+
+/// Apply a `diff_docs` patch forward (`forward = true`) or backward (`forward = false`).
+pub fn apply_doc(doc: std.json.Value, changes: std.json.Value, forward: bool) -> std.json.Value {
+    let (order, map, _) = obj_to_ordered(doc)
+    let (_, ch_map, _) = obj_to_ordered(changes)
+    let top_wanted: Vec<(u64, str)> = []
+
+    for k in ch_map.keys_view() {
+        let .Some(ch) = ch_map.get_view(k) else { continue }
+        if ch.get_view("v") is .Some(pv) {
+            let p = parse_pair_value(pv.to_owned())
+            let (has_target, target) = if forward { (p.has_after, p.after) } else { (p.has_before, p.before) }
+            if has_target {
+                if !map.contains(k) { order.push(k.clone()) }
+                map.insert(k.clone(), move target)
+                if !forward && p.has_index { top_wanted.push((p.index, k.clone())) }
+            } else {
+                let _ = map.remove(k)
+            }
+        } else if ch.get_view("d") is .Some(dv) {
+            let cur_sub = map.get_cloned(k) ?? make_json_object([], [])
+            let (sorder, smap, _) = obj_to_ordered(cur_sub)
+            let (_, sch, _) = obj_to_ordered(dv.to_owned())
+            let sub_wanted: Vec<(u64, str)> = []
+            for sk in sch.keys_view() {
+                if sch.get_cloned(sk) is .Some(spv) {
+                    let p = parse_pair_value(spv)
+                    let (has_target, target) = if forward { (p.has_after, p.after) } else { (p.has_before, p.before) }
+                    if has_target {
+                        if !smap.contains(sk) { sorder.push(sk.clone()) }
+                        smap.insert(sk.clone(), move target)
+                        if !forward && p.has_index { sub_wanted.push((p.index, sk.clone())) }
+                    } else {
+                        let _ = smap.remove(sk)
+                    }
+                }
+            }
+            let new_sub = reorder_object_keys(sorder, smap, sub_wanted)
+            if !map.contains(k) { order.push(k.clone()) }
+            map.insert(k.clone(), move new_sub)
+        } else if ch.get_view("l") is .Some(lv) {
+            let cur_list = list_items(map.get_cloned(k) ?? make_json_array([]))
+            let adds = if lv.get_view("add") is .Some(a) { list_items(a.to_owned()) } else { [] }
+            let raw_rems = if lv.get_view("remove") is .Some(r) { list_items(r.to_owned()) } else { [] }
+            let rems: Vec<(u64, std.json.Value)> = []
+            for rr in raw_rems {
+                if rr.is_array() && rr.len() >= 2 {
+                    let pos = if rr.at_view(0) is .Some(iv) { iv.as_u64() ?? 0 } else { 0 }
+                    let val: std.json.Value = if rr.at_view(1) is .Some(vv) { vv.to_owned() } else { .Null }
+                    rems.push((pos, move val))
+                }
+            }
+            let drop_keys: Set<str> = Set.new()
+            if forward {
+                for r in rems { drop_keys.insert(canonical_json_key(r.1.clone())) }
+            } else {
+                for a in adds { drop_keys.insert(canonical_json_key(a.clone())) }
+            }
+            let kept: Vec<std.json.Value> = []
+            for item in cur_list {
+                if !drop_keys.contains(canonical_json_key(item.clone())) {
+                    kept.push(item.clone())
+                }
+            }
+            if forward {
+                for a in adds { kept.push(a.clone()) }
+            } else {
+                rems.sort_by { a, b => a.0.cmp(b.0) }
+                for r in rems {
+                    let pos = std.num.min(r.0, kept.len())
+                    let next: Vec<std.json.Value> = []
+                    for i in 0..pos { next.push(kept[i].clone()) }
+                    next.push(r.1.clone())
+                    for i in pos..kept.len() { next.push(kept[i].clone()) }
+                    kept = next
+                }
+            }
+            if !map.contains(k) { order.push(k.clone()) }
+            map.insert(k.clone(), make_json_array(kept.view_of()))
+        }
+    }
+
+    reorder_object_keys(order, map, top_wanted)
+}
+
+/// Check whether all post-state (`"a"`) expectations of `changes` still hold in `doc`.
+/// Returns a list of conflicting `(key, subkey)` pairs (empty if clean).
+pub fn check_doc_conflicts(doc: std.json.Value, changes: std.json.Value) -> Vec<(str, str)> {
+    let conflicts: Vec<(str, str)> = []
+    let (_, map, _) = obj_to_ordered(doc)
+    let (_, ch_map, _) = obj_to_ordered(changes)
+
+    for k in ch_map.keys_view() {
+        let .Some(ch) = ch_map.get_view(k) else { continue }
+        if ch.get_view("v") is .Some(pv) {
+            let p = parse_pair_value(pv.to_owned())
+            let cur = map.get_cloned(k)
+            let ok = match (p.has_after, cur) {
+                (true, .Some(c)) => json_same(c, p.after),
+                (false, .None) => true,
+                _ => false,
+            }
+            if !ok { conflicts.push((k.clone(), "")) }
+        } else if ch.get_view("d") is .Some(dv) {
+            let (_, smap, _) = obj_to_ordered(map.get_cloned(k) ?? make_json_object([], []))
+            let (_, sch, _) = obj_to_ordered(dv.to_owned())
+            for sk in sch.keys_view() {
+                if sch.get_cloned(sk) is .Some(spv) {
+                    let p = parse_pair_value(spv)
+                    let cur = smap.get_cloned(sk)
+                    let ok = match (p.has_after, cur) {
+                        (true, .Some(c)) => json_same(c, p.after),
+                        (false, .None) => true,
+                        _ => false,
+                    }
+                    if !ok { conflicts.push((k.clone(), sk.clone())) }
+                }
+            }
+        } else if ch.get_view("l") is .Some(lv) {
+            let cur_items = list_items(map.get_cloned(k) ?? make_json_array([]))
+            let cur_keys: Set<str> = Set.new()
+            for item in cur_items { cur_keys.insert(canonical_json_key(item)) }
+            let adds = if lv.get_view("add") is .Some(a) { list_items(a.to_owned()) } else { [] }
+            let rems = if lv.get_view("remove") is .Some(r) { list_items(r.to_owned()) } else { [] }
+            let ok = true
+            for a in adds {
+                if !cur_keys.contains(canonical_json_key(a)) { ok = false }
+            }
+            for rr in rems {
+                if rr.is_array() && rr.len() >= 2 {
+                    if rr.at_view(1) is .Some(vv) {
+                        if cur_keys.contains(canonical_json_key(vv.to_owned())) { ok = false }
+                    }
+                }
+            }
+            if !ok { conflicts.push((k.clone(), "")) }
+        }
+    }
+    conflicts
+}
+
+priv fn check_tree_edges(reverted: std.json.Value, people_map: Map<str, std.json.Value>, arr_key: str) -> Option<str> {
+    if reverted.get_view(arr_key) is .Some(ev) {
+        for edge in list_items(ev.to_owned()) {
+            if edge.is_array() && edge.len() == 2 {
+                let a = if edge.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+                let b = if edge.at_view(1) is .Some(x) { x.as_str() ?? "" } else { "" }
+                if !a.is_empty() && !people_map.contains(a) { return .Some(a) }
+                if !b.is_empty() && !people_map.contains(b) { return .Some(b) }
+            }
+        }
+    }
+    .None
+}
+
+/// Check if reverting `tree_changes` on `tree_val` would leave any parent/partner link dangling.
+pub fn check_tree_dangling(tree_val: std.json.Value, tree_changes: std.json.Value) -> Option<str> {
+    let reverted = apply_doc(tree_val, tree_changes, false)
+    let (_, people_map, _) = obj_to_ordered(if reverted.get_view("people") is .Some(p) { p.to_owned() } else { make_json_object([], []) })
+    if check_tree_edges(reverted.clone(), people_map.clone(), "parents") is .Some(missing) { return .Some(missing) }
+    check_tree_edges(reverted, people_map, "partners")
+}
+
+/// Check which tracked plug-in file kind corresponds to `path` under `data_dir`.
+pub fn tracked_file_kind(data_dir: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let data_norm = std.path.normalize(std.sys.Fs.resolve(data_dir) catch { std.sys.IoError { .. } => data_dir.clone() })
+    let path_norm = std.path.normalize(std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() })
+    let prefix = if data_norm.ends_with("/") { data_norm } else { "${data_norm}/" }
+    if !path_norm.starts_with(prefix) { return .None }
+    let rel = path_norm[prefix.len()..].clone()
+    if rel == "suggest-rejections.json" || rel == "not-duplicates.json" || rel == "conflict-ok.json" {
+        return .Some("file:$rel")
+    }
+    if rel.starts_with("matching-groups/") && rel.ends_with(".json") {
+        let rest = rel[16..].clone()
+        if !rest.contains("/") && !rest.is_empty() {
+            return .Some("file:$rel")
+        }
+    }
+    .None
+}
+
+pub fn parse_history_entry(line: str) -> Option<HistoryEntry> {
+    let v = (try std.json.Value.parse(line)).ok()?
+    let id = v.get_view("id")?.as_i64()?
+    let time = json_str_or(v, "time", "")
+    let kind = json_str_or(v, "kind", "change")
+    let action = json_str_or(v, "action", "")
+    let base = json_str_or(v, "base", "")
+    let undoes: Option<i64> = if v.get_view("undoes") is .Some(uv) { uv.as_i64() } else { .None }
+    let undoable = json_bool_or(v, "undoable", true)
+    let note = json_str_or(v, "note", "")
+    let counts: Map<str, i64> = Map.new()
+    if v.get_view("counts") is .Some(cv) {
+        match cv.to_owned() {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if values[i].as_i64() is .Some(n) { counts.insert(keys[i].clone(), n) }
+                }
+            },
+            _ => {},
+        }
+    }
+    let faces: Vec<i64> = []
+    if v.get_view("faces") is .Some(fv) {
+        for i in 0..fv.len() {
+            if fv.at_view(i) is .Some(x) {
+                if x.as_i64() is .Some(n) { faces.push(n) }
+            }
+        }
+    }
+    let changes: Map<str, std.json.Value> = Map.new()
+    if v.get_view("changes") is .Some(chv) {
+        match chv.to_owned() {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    changes.insert(keys[i].clone(), values[i].clone())
+                }
+            },
+            _ => {},
+        }
+    }
+    .Some(HistoryEntry { id, time, kind, action, base, undoes, undoable, note, counts, faces, changes })
+}
+
+pub fn encode_history_entry_line(e: HistoryEntry) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    out.push_i64(e.id)
+    out.push_str(",\"time\":")
+    push_json_str(mut out, e.time)
+    out.push_str(",\"kind\":")
+    push_json_str(mut out, e.kind)
+    out.push_str(",\"action\":")
+    push_json_str(mut out, e.action)
+    if e.undoes is .Some(u) {
+        out.push_str(",\"undoes\":")
+        out.push_i64(u)
+        out.push_str(",\"base\":")
+        push_json_str(mut out, e.base)
+    }
+    out.push_str(",\"counts\":{")
+    let cf = true
+    for k in e.counts.keys_view() {
+        if e.counts.get_cloned(k) is .Some(n) {
+            if n == 0 { continue }
+            if !cf { out.push_byte(',') }
+            push_json_str(mut out, k)
+            out.push_byte(':')
+            out.push_i64(n)
+            cf = false
+        }
+    }
+    out.push_str("},\"undoable\":")
+    out.push_str(if e.undoable { "true" } else { "false" })
+    if !e.undoable && !e.note.is_empty() {
+        out.push_str(",\"note\":")
+        push_json_str(mut out, e.note)
+    }
+    if !e.faces.is_empty() {
+        out.push_str(",\"faces\":[")
+        let cap = std.num.min(200, e.faces.len())
+        for i in 0..cap {
+            if i > 0 { out.push_byte(',') }
+            out.push_i64(e.faces[i])
+        }
+        out.push_byte(']')
+    }
+    out.push_str(",\"changes\":{")
+    let chf = true
+    for k in e.changes.keys_view() {
+        if e.changes.get_view(k) is .Some(v) {
+            if !chf { out.push_byte(',') }
+            push_json_str(mut out, k)
+            out.push_byte(':')
+            out.push_str(v.to_owned().encode())
+            chf = false
+        }
+    }
+    out.push_str("}}\n")
+    out.to_str() ?? "{}\n"
+}
+
+pub fn load_history(data_dir: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
+    let path = std.path.join(data_dir, "history.jsonl")
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    let entries: Vec<HistoryEntry> = []
+    let seen: Set<i64> = Set.new()
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if parse_history_entry(t) is .Some(e) {
+            if !seen.contains(e.id) {
+                seen.insert(e.id)
+                entries.push(move e)
+            }
+        }
+    }
+    entries
+}
+
+/// Compute which entry IDs are currently undone (parity with `Journal.undone`).
+pub fn compute_undone_map(entries: [HistoryEntry]) -> Map<i64, bool> {
+    let by: Map<i64, i64> = Map.new()
+    for e in entries {
+        if e.undoes is .Some(u) {
+            by.insert(u, e.id)
+        }
+    }
+    let out: Map<i64, bool> = Map.new()
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        let id = entries[i].id
+        let is_u = if by.get_cloned(id) is .Some(j) {
+            !(out.get_cloned(j) ?? false)
+        } else {
+            false
+        }
+        out.insert(id, is_u)
+    }
+    out
+}
+
+pub fn is_changes_undoable(changes: Map<str, std.json.Value>) -> (bool, str) {
+    if changes.get_view("photos") is .Some(pv) {
+        let has_added = if pv.get_view("added") is .Some(a) { a.len() > 0 } else { false }
+        let has_removed = if pv.get_view("removed") is .Some(r) { r.len() > 0 } else { false }
+        if has_added || has_removed {
+            return (false, "Photos were added to or taken out of the library; imports can’t be undone here.")
+        }
+    }
+    (true, "")
+}
+
+/// Append a new committed entry to `<data>/history.jsonl`, healing a missing trailing newline.
+pub fn append_history_entry(
+    data_dir: str,
+    kind: str,
+    action: str,
+    base: str,
+    undoes: Option<i64>,
+    counts: Map<str, i64>,
+    faces: Vec<i64>,
+    changes: Map<str, std.json.Value>,
+) -> HistoryEntry needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let existing = load_history(data_dir)
+    let max_id: i64 = 0
+    for e in existing {
+        if e.id > max_id { max_id = e.id }
+    }
+    let (undoable, note) = is_changes_undoable(changes)
+    let uniq_faces: Vec<i64> = []
+    let fseen: Set<i64> = Set.new()
+    for f in faces {
+        if !fseen.contains(f) { fseen.insert(f); uniq_faces.push(f) }
+    }
+    uniq_faces.sort()
+
+    let entry = HistoryEntry {
+        id: max_id + 1,
+        time: now_local_iso(),
+        kind: kind.clone(),
+        action: action.clone(),
+        base: base.clone(),
+        undoes,
+        undoable,
+        note,
+        counts: counts.clone(),
+        faces: move uniq_faces,
+        changes: changes.clone(),
+    }
+    let line = encode_history_entry_line(entry.clone())
+    let path = std.path.join(data_dir, "history.jsonl")
+    let prev = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+    let buf = std.bytes.Bytes.with_capacity(prev.len() + line.len() + 1)
+    buf.push_bytes(prev)
+    if buf.len() > 0 && buf.view_of()[buf.len() - 1] != '\n' {
+        buf.push_byte('\n')
+    }
+    buf.push_str(line)
+    std.sys.Fs.write_durable(path, buf.view_of(), std.os.SyncMode.Ordered) catch { e => fail io_err(e) }
+    entry
+}
+
+priv fn kind_file_path(data_dir: str, kind: str) -> Option<str> {
+    if kind == "labels" { return .Some(std.path.join(data_dir, "labels.json")) }
+    if kind == "tree" { return .Some(std.path.join(data_dir, "tree.json")) }
+    if kind == "people" { return .Some(std.path.join(data_dir, "people.json")) }
+    if kind == "photos" { return .Some(std.path.join(data_dir, "photos.json")) }
+    if kind.starts_with("file:") {
+        let rel = kind[5..].clone()
+        return .Some(std.path.join(data_dir, rel))
+    }
+    .None
+}
+
+priv fn read_kind_json(data_dir: str, kind: str) -> std.json.Value needs { std.sys.Fs } {
+    let .Some(p) = kind_file_path(data_dir, kind) else { return make_json_object([], []) }
+    let text = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return if kind == "photos" { make_json_array([]) } else { make_json_object([], []) },
+    }
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => if kind == "photos" { make_json_array([]) } else { make_json_object([], []) },
+    }
+}
+
+/// Undo (or redo, when targeting an `"undo"` entry) a history entry against `<data>/` files.
+pub fn undo_history_entry(data_dir: str, target_id: Option<i64>) -> UndoResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let entries = load_history(data_dir)
+    let undone = compute_undone_map(entries.view_of())
+
+    let picked_opt: Option<HistoryEntry> = match target_id {
+        .Some(tid) => {
+            let found: Option<HistoryEntry> = .None
+            for e in entries {
+                if e.id == tid { found = .Some(e.clone()); break }
+            }
+            if found.is_none() { fail .Invalid { message: "History entry $tid not found." } }
+            found
+        },
+        .None => {
+            let found: Option<HistoryEntry> = .None
+            let i = entries.len()
+            while i > 0 {
+                i -= 1
+                let e = entries[i]
+                if e.kind != "undo" && !(undone.get_cloned(e.id) ?? false) && e.undoable {
+                    found = .Some(e.clone())
+                    break
+                }
+            }
+            found
+        },
+    }
+
+    let .Some(e) = picked_opt else {
+        return UndoResult { ok: false, nothing: true, message: "Nothing to undo yet." }
+    }
+    if undone.get_cloned(e.id) ?? false {
+        let base_label = if !e.base.is_empty() { e.base } else { e.action }
+        let verb = if e.kind == "undo" { "redone" } else { "undone" }
+        return UndoResult { ok: false, nothing: true, message: "“$base_label” is already $verb." }
+    }
+    if !e.undoable {
+        fail .Conflict { message: if !e.note.is_empty() { e.note } else { "This change can’t be undone here." } }
+    }
+
+    // 1. Verify no value conflicts and no dangling tree references before mutating anything
+    for kind in e.changes.keys_view() {
+        let .Some(ch) = e.changes.get_cloned(kind) else { continue }
+        let cur = read_kind_json(data_dir, kind)
+        if kind == "photos" {
+            if ch.get_view("records") is .Some(recs) {
+                let by_p: Map<str, std.json.Value> = Map.new()
+                for item in list_items(cur) {
+                    let p = json_str_or(item, "path", "")
+                    if !p.is_empty() { by_p.insert(move p, item.clone()) }
+                }
+                let (_, rmap, _) = obj_to_ordered(recs.to_owned())
+                for p in rmap.keys_view() {
+                    let .Some(pcur) = by_p.get_cloned(p) else {
+                        fail .Conflict { message: "Can’t undo: photo $p is no longer in the library." }
+                    }
+                    if rmap.get_cloned(p) is .Some(pch) {
+                        let c = check_doc_conflicts(pcur, pch)
+                        if !c.is_empty() {
+                            fail .Conflict { message: "Can’t undo: $p was changed later." }
+                        }
+                    }
+                }
+            }
+        } else {
+            let c = check_doc_conflicts(cur.clone(), ch.clone())
+            if !c.is_empty() {
+                fail .Conflict { message: "Can’t undo: $kind was changed later." }
+            }
+            if kind == "tree" {
+                if check_tree_dangling(cur, ch) is .Some(missing) {
+                    fail .Conflict { message: "Can’t undo: reverting tree would drop links for $missing." }
+                }
+            }
+        }
+    }
+
+    // 2. Apply reverts & compute inverse diffs for the undo/redo journal entry
+    let rev_changes: Map<str, std.json.Value> = Map.new()
+    let changed_kinds: Vec<str> = []
+    for kind in e.changes.keys_view() {
+        let .Some(ch) = e.changes.get_cloned(kind) else { continue }
+        let before_val = read_kind_json(data_dir, kind)
+        if kind == "photos" {
+            let items = list_items(before_val.clone())
+            let new_items: Vec<std.json.Value> = []
+            let (_, rmap, _) = obj_to_ordered(if ch.get_view("records") is .Some(r) { r.to_owned() } else { make_json_object([], []) })
+            for item in items {
+                let p = json_str_or(item, "path", "")
+                if rmap.get_cloned(p) is .Some(pch) {
+                    new_items.push(apply_doc(item, pch, false))
+                } else {
+                    new_items.push(item.clone())
+                }
+            }
+            let after_val = make_json_array(new_items.view_of())
+            let recs: Vec<PhotoRecord> = []
+            for item in new_items { recs.push(parse_photo_record(item)) }
+            save_photos(data_dir, recs.view_of())?
+            let d = diff_photos_values(before_val, after_val)
+            if d.len() > 0 { rev_changes.insert(kind.clone(), move d) }
+        } else {
+            let after_val = apply_doc(before_val.clone(), ch, false)
+            if kind == "labels" {
+                let doc = parse_labels_json(after_val.encode())?
+                save_labels(data_dir, doc)?
+            } else if kind == "tree" {
+                let doc = parse_tree_json(after_val.encode())?
+                save_tree(data_dir, doc)?
+            } else if kind == "people" {
+                let doc = parse_people_json(after_val.encode())?
+                save_people(data_dir, doc)?
+            } else if kind.starts_with("file:") {
+                if kind_file_path(data_dir, kind) is .Some(fp) {
+                    if after_val.len() == 0 {
+                        let _ = (try std.sys.Fs.remove(fp)).is_ok()
+                    } else {
+                        let text = std.json.format_pretty_with(after_val.encode(), std.json.PrettyOptions { indent: 1 }) catch { std.json.Bad { .. } => after_val.encode() }
+                        std.sys.Fs.write_atomic(fp, std.bytes.of_str(text)) catch { err => fail io_err(err) }
+                    }
+                }
+            }
+            let d = diff_docs(before_val, after_val)
+            if d.len() > 0 { rev_changes.insert(kind.clone(), move d) }
+        }
+        changed_kinds.push(kind.clone())
+    }
+    changed_kinds.sort()
+
+    let new_kind = if e.kind == "undo" { "redo" } else { "undo" }
+    let base_name = if !e.base.is_empty() { e.base.clone() } else { e.action.clone() }
+    let prefix = if new_kind == "redo" { "Redid: " } else { "Undid: " }
+    let recorded = append_history_entry(
+        data_dir,
+        new_kind,
+        "${prefix}${base_name}",
+        base_name,
+        .Some(e.id),
+        e.counts,
+        e.faces,
+        rev_changes,
+    )?
+    UndoResult {
+        ok: true,
+        undone_id: e.id,
+        entry_id: recorded.id,
+        changed_kinds,
+    }
+}
+
+// --- Rolling Snapshots (`<data>/snapshots/YYYY-MM-DD_HHMM/`) ---
+
+priv fn is_snapshot_name(s: str) -> bool {
+    if s.len() != 15 { return false }
+    if s.byte(4) != '-' || s.byte(7) != '-' || s.byte(10) != '_' { return false }
+    for i in 0..15 {
+        if i == 4 || i == 7 || i == 10 { continue }
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+pub fn list_snapshots(data_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = std.path.join(data_dir, "snapshots")
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind is .Dir && is_snapshot_name(e.name) {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+priv fn same_file_stat(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let sa = std.sys.Fs.stat(a) catch { std.sys.IoError { .. } => return false }
+    let sb = std.sys.Fs.stat(b) catch { std.sys.IoError { .. } => return false }
+    sa.len == sb.len && sa.modified.ns == sb.modified.ns
+}
+
+/// Take a rolling snapshot of `{labels,tree,people,photos}.json` if anything changed since the previous snapshot.
+pub fn take_snapshot(data_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let tracked: [str; 4] = ["labels.json", "tree.json", "people.json", "photos.json"]
+    let existing: Vec<str> = []
+    for name in tracked {
+        let p = std.path.join(data_dir, name)
+        if (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }) {
+            existing.push(name.clone())
+        }
+    }
+    if existing.is_empty() { return .None }
+
+    let snaps_dir = std.path.join(data_dir, "snapshots")
+    std.sys.Fs.make_dir_all(snaps_dir) catch { e => fail io_err(e) }
+    let prev_list = list_snapshots(data_dir)
+    let prev_dir: Option<str> = if !prev_list.is_empty() {
+        .Some(std.path.join(snaps_dir, prev_list[prev_list.len() - 1]))
+    } else {
+        .None
+    }
+
+    if prev_dir is .Some(pd) {
+        let all_same = true
+        for name in existing {
+            if !same_file_stat(std.path.join(data_dir, name), std.path.join(pd, name)) {
+                all_same = false
+                break
+            }
+        }
+        if all_same { return .None }
+    }
+
+    let stamp = snapshot_stamp_now()
+    let target = std.path.join(snaps_dir, stamp)
+    if (std.sys.Fs.exists(target) catch { std.sys.IoError { .. } => false }) { return .None }
+
+    let tmp = std.path.join(snaps_dir, ".tmp-${stamp}")
+    let _ = (try std.sys.Fs.remove_tree(tmp)).is_ok()
+    std.sys.Fs.make_dir_all(tmp) catch { e => fail io_err(e) }
+
+    for name in existing {
+        let src = std.path.join(data_dir, name)
+        let dst = std.path.join(tmp, name)
+        let linked = false
+        if prev_dir is .Some(pd) {
+            let pfile = std.path.join(pd, name)
+            if same_file_stat(src, pfile) {
+                linked = try {
+                    std.sys.Fs.link_os(std.path.OsPath.from_str(pfile), std.path.OsPath.from_str(dst))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        }
+        if !linked {
+            let bytes = std.sys.Fs.read(src) catch { e => fail io_err(e) }
+            std.sys.Fs.write(dst, bytes) catch { e => fail io_err(e) }
+        }
+    }
+    std.sys.Fs.rename(tmp, target) catch { e => fail io_err(e) }
+    prune_snapshots(data_dir)
+    .Some(stamp)
+}
+
+/// Keep the newest 48 snapshots plus the last snapshot of each day in the last 30 days.
+pub fn prune_snapshots(data_dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let snaps_dir = std.path.join(data_dir, "snapshots")
+    let names = list_snapshots(data_dir)
+    let keep: Set<str> = Set.new()
+
+    // Keep newest 48
+    let start_recent = if names.len() > 48 { names.len() - 48 } else { 0 }
+    for i in start_recent..names.len() {
+        keep.insert(names[i].clone())
+    }
+
+    // Keep last of each calendar day >= today - 30 days
+    let cutoff_date = std.time.add_days(today_date_local(), -30)
+    let cutoff_str = "${pad4(cutoff_date.year.to_i64())}-${pad2(month_num(cutoff_date.month))}-${pad2(cutoff_date.day.to_i64())}"
+    let last_by_day: Map<str, str> = Map.new()
+    for nm in names {
+        let day = nm[0..10].clone()
+        if day.cmp(cutoff_str) is .Greater | .Equal {
+            last_by_day.insert(move day, nm.clone())
+        }
+    }
+    for d in last_by_day.keys_view() {
+        if last_by_day.get_cloned(d) is .Some(nm) { keep.insert(move nm) }
+    }
+
+    for nm in names {
+        if !keep.contains(nm) {
+            let _ = (try std.sys.Fs.remove_tree(std.path.join(snaps_dir, nm))).is_ok()
+        }
+    }
+}

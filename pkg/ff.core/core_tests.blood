@@ -1,0 +1,320 @@
+namespace ff.core
+
+// --- NPY binary round-trip tests ---
+
+test "npy float32 2d and i64 1d round-trip matches numpy format" {
+    let m = Float32Matrix.empty(3)
+    m.push_row([0.5f32, -1.25f32, 3.0f32])?
+    m.push_row([0.0f32, 1.0f32, -0.5f32])?
+    let encoded = encode_npy_f32_2d(m)
+    // Header must start with \x93NUMPY and be 64-byte aligned
+    assert encoded[0] == 0x93u8 && encoded[1] == 'N' && encoded[5] == 'Y'
+    let hdr = parse_npy_header(encoded)?
+    assert hdr.data_offset % 64 == 0
+    assert hdr.shape.len() == 2 && hdr.shape[0] == 2 && hdr.shape[1] == 3
+    let dec = decode_npy_f32_2d(encoded)?
+    assert dec.rows == 2 && dec.cols == 3
+    assert dec.row_view(0)[1] == -1.25f32
+    assert dec.row_view(1)[2] == -0.5f32
+
+    let ids: Vec<i64> = [42, 7, 999999]
+    let id_bytes = encode_npy_i64_1d(ids)
+    let dec_ids = decode_npy_i64_1d(id_bytes)?
+    assert dec_ids.len() == 3 && dec_ids[0] == 42 && dec_ids[2] == 999999
+}
+
+// --- EXIF transpose tests ---
+
+test "exif transpose 90 CW swaps dimensions and places pixels accurately" {
+    // 2x1 image: (0,0)=Red, (1,0)=Blue
+    let px: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8]
+    let img = image.Image { w: 2u32, h: 1u32, pixels: move px }
+    let rot = exif_transpose_image(move img, 6u16)
+    assert rot.w == 1u32 && rot.h == 2u32
+    // (0,0) -> (0,0) Red; (1,0) -> (0,1) Blue
+    assert rot.pixels[0] == 255u8 && rot.pixels[2] == 0u8
+    assert rot.pixels[4] == 0u8 && rot.pixels[6] == 255u8
+}
+
+// --- People filters parity tests (matching tests/test_people_filters.py) ---
+
+priv fn make_people_filter_tree() -> TreeDoc {
+    let people: Map<str, TreePerson> = Map.new()
+    for n in ["Me", "Mom", "Dad", "Sister", "Grandma", "Aunt", "Cousin", "Partner", "Unknown"] {
+        people.insert(n.clone(), TreePerson {})
+    }
+    TreeDoc {
+        people,
+        parents: [
+            ("Mom", "Me"),
+            ("Dad", "Me"),
+            ("Mom", "Sister"),
+            ("Grandma", "Mom"),
+            ("Grandma", "Aunt"),
+            ("Aunt", "Cousin"),
+            ("Missing", "Unknown"),
+        ],
+        partners: [
+            ("Me", "Partner"),
+            ("Mom", "Dad"),
+        ],
+    }
+}
+
+test "people_filters shortest family connections with partners" {
+    let doc = make_people_filter_tree()
+    let rel = relations(doc, "Me", true)?
+    assert rel.distances.get_cloned("Me") == .Some(0)
+    assert rel.distances.get_cloned("Mom") == .Some(1)
+    assert rel.distances.get_cloned("Sister") == .Some(2)
+    assert rel.distances.get_cloned("Grandma") == .Some(2)
+    assert rel.distances.get_cloned("Cousin") == .Some(4)
+    assert rel.distances.get_cloned("Partner") == .Some(1)
+    assert !rel.distances.contains("Unknown")
+}
+
+test "people_filters parent-child only excludes partner" {
+    let doc = make_people_filter_tree()
+    let rel = relations(doc, "Cousin", false)?
+    assert rel.distances.get_cloned("Me") == .Some(4)
+    assert !rel.distances.contains("Partner")
+}
+
+test "people_filters missing root fails with clear error" {
+    let doc = make_people_filter_tree()
+    let failed = match try relations(doc, "Missing", true) {
+        .Ok(_) => false,
+        .Err(Error.Invalid { message }) => message.contains("Choose a person"),
+        .Err(_) => false,
+    }
+    assert failed
+}
+
+test "people_filters source counts deduplicate and classify FamilySearch" {
+    let photos: Vec<PhotoRecord> = [
+        PhotoRecord { path: "a" },
+        PhotoRecord { path: "b", source: "FamilySearch" },
+        PhotoRecord { path: "c", memory_id: "123" },
+    ]
+    let pp: Map<str, Vec<str>> = Map.new()
+    pp.insert("Both", ["a", "a", "b"])
+    pp.insert("Only FS", ["b", "c"])
+    pp.insert("None", [])
+    let counts = photo_counts(pp, photos.view_of())
+    assert counts.get_cloned("Both") == .Some(PersonPhotoCounts { total: 2, album: 1, familysearch: 1 })
+    assert counts.get_cloned("Only FS") == .Some(PersonPhotoCounts { total: 2, album: 0, familysearch: 2 })
+    assert counts.get_cloned("None") == .Some(PersonPhotoCounts { total: 0, album: 0, familysearch: 0 })
+}
+
+test "people_filters default_root requires unique saved ID" {
+    let doc = make_people_filter_tree()
+    let ids = PeopleDoc {}
+    ids.entries.insert("Me", PersonIdentity { familysearch_id: "ROOT-001" })
+    assert default_root(doc.clone(), ids.clone(), "ROOT-001") == "Me"
+    assert default_root(doc.clone(), ids.clone(), "") == ""
+    ids.entries.insert("Mom", PersonIdentity { familysearch_id: "ROOT-001" })
+    assert default_root(doc, ids, "ROOT-001") == ""
+}
+
+// --- Photo gallery parity tests (matching tests/test_photo_gallery.py) ---
+
+priv fn make_gallery_fixture() -> (Vec<PhotoRecord>, Vec<FaceRecord>, Map<str, str>, Map<str, Vec<str>>) {
+    let photos: Vec<PhotoRecord> = [
+        PhotoRecord { path: "both.jpg", caption: "Both" },
+        PhotoRecord { path: "mother.jpg", caption: "Mother" },
+        PhotoRecord { path: "father.jpg", caption: "Father" },
+        PhotoRecord { path: "unknown.jpg", caption: "Unknown" },
+        PhotoRecord { path: "source.jpg", caption: "Source", source: "FamilySearch" },
+    ]
+    let faces: Vec<FaceRecord> = [
+        FaceRecord { id: 0, photo: "both.jpg" },
+        FaceRecord { id: 1, photo: "both.jpg" },
+        FaceRecord { id: 2, photo: "both.jpg" },
+        FaceRecord { id: 3, photo: "mother.jpg" },
+        FaceRecord { id: 4, photo: "father.jpg" },
+        FaceRecord { id: 5, photo: "unknown.jpg" },
+    ]
+    let names: Map<str, str> = Map.new()
+    names.insert("0", "Mother")
+    names.insert("1", "Mother")
+    names.insert("2", "Father")
+    names.insert("3", "Mother")
+    names.insert("4", "Father")
+    names.insert("5", "_ignore")
+    let assoc: Map<str, Vec<str>> = Map.new()
+    assoc.insert("Mother", ["source.jpg", "source.jpg"])
+    (photos, faces, names, assoc)
+}
+
+test "photo_gallery AND/OR, deduplication, source filter, pagination, and unknown person" {
+    let (photos, faces, names, assoc) = make_gallery_fixture()
+
+    let r_and = query_gallery(photos.view_of(), faces.view_of(), names.clone(), assoc.clone(), GalleryQuery {
+        selected: ["Mother", "Father"], mode: "and",
+    })?
+    assert r_and.total == 1 && r_and.photos[0].path == "both.jpg"
+    assert r_and.photos[0].people.len() == 2 && r_and.photos[0].people[0] == "Father" && r_and.photos[0].people[1] == "Mother"
+
+    let r_or = query_gallery(photos.view_of(), faces.view_of(), names.clone(), assoc.clone(), GalleryQuery {
+        selected: ["Mother", "Father"], mode: "or",
+    })?
+    assert r_or.total == 4
+
+    let r_all = query_gallery(photos.view_of(), faces.view_of(), names.clone(), assoc.clone(), GalleryQuery {})?
+    assert r_all.total == 5
+    assert !r_all.people.contains("_ignore")
+    assert r_all.people.get_cloned("Mother") == .Some(3)
+
+    let r_alb = query_gallery(photos.view_of(), faces.view_of(), names.clone(), assoc.clone(), GalleryQuery { source: "album" })?
+    assert r_alb.total == 4
+    let r_fs = query_gallery(photos.view_of(), faces.view_of(), names.clone(), assoc.clone(), GalleryQuery { source: "familysearch" })?
+    assert r_fs.total == 1
+
+    let r_page = query_gallery(photos.view_of(), faces.view_of(), names.clone(), assoc.clone(), GalleryQuery {
+        selected: ["Mother"], offset: 1, limit: 1,
+    })?
+    assert r_page.total == 3 && r_page.photos.len() == 1 && r_page.photos[0].path == "mother.jpg"
+
+    let r_unk = query_gallery(photos.view_of(), faces.view_of(), names, assoc, GalleryQuery {
+        selected: ["Mother", "Unknown"], mode: "and",
+    })?
+    assert r_unk.total == 0
+}
+
+test "photo_gallery thumbnail caches upright JPEG and preserves original" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ff_gal_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("lib")?
+        let cache = tmp.join("cache")?
+        std.sys.Fs.make_dir_all(root)?
+
+        // Create a 1000x600 synthetic PNG and save as photo.png
+        let px = Vec.filled<u8>(1000 * 600 * 4, 180u8)
+        let png = image.png_encode(image.Image { w: 1000u32, h: 600u32, pixels: move px }) catch { e => fail img_err(e) }
+        let photo_path = std.path.join(root, "photo.png")
+        std.sys.Fs.write(photo_path, png.clone())?
+
+        let rec = PhotoRecord { path: "photo.png" }
+        let t1 = gallery_thumbnail(rec.clone(), root, cache)?
+        let t2 = gallery_thumbnail(rec, root, cache)?
+        assert t1 == t2
+
+        let tb = std.sys.Fs.read(t1)?
+        let timg = decode_upright_image(tb)?
+        assert timg.w == 800u32 && timg.h == 480u32
+        let orig_after = std.sys.Fs.read(photo_path)?
+        assert orig_after.len() == png.len()
+    }
+}
+
+// --- Tree GEDCOM export & rename tests ---
+
+test "tree GEDCOM 5.5.1 export and rename" {
+    let people: Map<str, TreePerson> = Map.new()
+    people.insert("Ann Ward", TreePerson { born: "1940", sex: "F" })
+    people.insert("Lee Ward", TreePerson { born: "1938", died: "2020", sex: "M" })
+    people.insert("Sam Ward", TreePerson { born: "1965", sex: "M" })
+    let doc = TreeDoc {
+        people,
+        parents: [("Ann Ward", "Sam Ward"), ("Lee Ward", "Sam Ward")],
+        partners: [("Lee Ward", "Ann Ward")],
+    }
+    let fs_ids: Map<str, str> = Map.new()
+    fs_ids.insert("Ann Ward", "ABCD-123")
+    let ged = export_gedcom(doc.clone(), Map.new(), fs_ids, "30 DEC 2026")
+    assert ged.contains("1 SOUR FamilyFaces")
+    assert ged.contains("2 VERS 5.5.1")
+    assert ged.contains("1 NAME Ann /Ward/")
+    assert ged.contains("1 _FSFTID ABCD-123")
+    assert ged.contains("1 HUSB @I2@")
+    assert ged.contains("1 WIFE @I1@")
+    assert ged.contains("1 CHIL @I3@")
+    assert ged.ends_with("0 TRLR\n")
+
+    assert rename_in_tree_doc(mut doc, "Ann Ward", "Anna Ward")
+    assert doc.people.contains("Anna Ward") && !doc.people.contains("Ann Ward")
+    assert doc.partners[0].0 == "Anna Ward" && doc.partners[0].1 == "Lee Ward"
+}
+
+// --- History diff, undo, redo, conflict, dangling-tree, only_unnamed, photo_edit, remove/restore ---
+
+test "history diff, undo, redo, conflict detection, and only_unnamed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ff_hist_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data = tmp.join("data")?
+        std.sys.Fs.make_dir_all(data)?
+
+        // Name face 0 as Ann
+        let r1 = apply_labels_batch(data, 3, [LabelBatchItem { faces: [0], name: .Some("Ann") }], false, false, "Named Ann")?
+        assert r1.changed.len() == 1 && r1.changed[0] == 0
+
+        // only_unnamed=true on [0, 1, 2] as _ignore skips face 0!
+        let r2 = apply_labels_batch(data, 3, [LabelBatchItem { faces: [0, 1, 2], name: .Some("_ignore") }], true, false, "Nobody else")?
+        assert r2.changed.len() == 2 && r2.changed[0] == 1 && r2.changed[1] == 2
+        let lbls = load_labels(data)?
+        assert lbls.names.get_cloned("0") == .Some("Ann")
+        assert lbls.names.get_cloned("1") == .Some("_ignore")
+
+        // Undo r2 -> faces 1 and 2 become unnamed again, face 0 stays Ann
+        let u1 = undo_history_entry(data, .None)?
+        assert u1.ok && u1.undone_id == (r2.history_id ?? 0)
+        let lbls2 = load_labels(data)?
+        assert lbls2.names.get_cloned("0") == .Some("Ann")
+        assert !lbls2.names.contains("1") && !lbls2.names.contains("2")
+
+        // Redo by undoing the undo entry
+        let redo = undo_history_entry(data, .Some(u1.entry_id))?
+        assert redo.ok
+        let lbls3 = load_labels(data)?
+        assert lbls3.names.get_cloned("1") == .Some("_ignore")
+    }
+}
+
+test "photo edit date_source state machine and remove/restore" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ff_edit_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lib = tmp.join("lib")?
+        let data = tmp.join("data")?
+        std.sys.Fs.make_dir_all(lib)?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.write(std.path.join(lib, "pic.jpg"), [0xFFu8, 0xD8u8, 0xFFu8, 0xD9u8])?
+
+        let cfg = AppConfig {
+            app_dir: tmp.path(),
+            config_path: tmp.join("config.json")?,
+            library: lib.clone(),
+            data: data.clone(),
+            configured: true,
+            legacy: false,
+            album_name: "Album",
+            home_person: "",
+            models_dir: tmp.join("models")?,
+            fs_connection_script: "",
+            fs_upload_script: "",
+            fs_enabled: false,
+            rotate_skip: [],
+        }
+        save_photos(data, [PhotoRecord { path: "pic.jpg", batch: "Album", order: 0, date: "1990:01:01" }])?
+        let e1 = edit_photo_record(cfg.clone(), "pic.jpg", .Some("Reunion"), .Some("1985"))?
+        assert e1.changed && e1.date == "1985" && e1.date_source == "you"
+        // Clearing user date restores original file date
+        let e2 = edit_photo_record(cfg.clone(), "pic.jpg", .None, .Some(""))?
+        assert e2.changed && e2.date == "1990:01:01" && e2.date_source == ""
+
+        // Remove and restore photo
+        let faces: Vec<FaceRecord> = [FaceRecord { id: 0, photo: "pic.jpg" }]
+        let _ = apply_labels_batch(data, 1, [LabelBatchItem { faces: [0], name: .Some("Ann") }], false, false, "Name Ann")?
+        let (rem, fc) = remove_photos(cfg.clone(), ["pic.jpg"], faces.view_of())?
+        assert rem.len() == 1 && fc == 1
+        assert load_labels(data)?.names.get_cloned("0") == .Some("_ignore")
+        assert load_photos(cfg.clone())?.is_empty()
+
+        let restored = restore_photos(cfg.clone(), ["pic.jpg"])?
+        assert restored.len() == 1
+        assert load_labels(data)?.names.get_cloned("0") == .Some("Ann")
+        assert load_photos(cfg)?.len() == 1
+    }
+}

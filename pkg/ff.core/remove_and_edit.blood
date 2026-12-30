@@ -1,0 +1,629 @@
+namespace ff.core
+
+// Labeling (`only_unnamed` / `reject` atomic transaction), photo caption/date editing
+// (`date_source`/`date_file` state machine), and photo removal/restoration
+// (parity with `serve.py:/api/label`, `api_photo_edit.py`, and `api_remove.py`).
+
+pub struct LabelBatchItem {
+    pub faces: Vec<i64>
+    pub name: Option<str>
+}
+
+pub struct LabelApplyResult {
+    pub changed: Vec<i64>
+    pub total_faces: u64
+    pub history_id: Option<i64> = .None
+}
+
+/// Clean a face name: trim, max 200 chars; empty/None becomes `.None`.
+pub fn clean_label_name(raw: Option<str>) -> Option<str> fails { Error } {
+    let .Some(s) = raw else { return .None }
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    if t.len() > 200 {
+        fail .Invalid { message: "Name is too long (max 200 chars)." }
+    }
+    .Some(move t)
+}
+
+/// Apply one or more `(faces, name)` updates atomically to `labels.json`, supporting
+/// `only_unnamed` (skips any face already present in `labels.names`, including `_ignore`)
+/// and `reject` (appends face IDs to `labels.rejected`). Journals one History entry if changed.
+pub fn apply_labels_batch(
+    data_dir: str,
+    face_count: i64,
+    batch: [LabelBatchItem],
+    only_unnamed: bool,
+    reject: bool,
+    action_label: str,
+) -> LabelApplyResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    // Upfront validation before mutating
+    let cleaned_names: Vec<Option<str>> = []
+    let total_input: u64 = 0
+    for item in batch {
+        cleaned_names.push(clean_label_name(item.name.clone())?)
+        for fid in item.faces {
+            if fid < 0 || fid >= face_count {
+                fail .Invalid { message: "Face ID $fid out of range" }
+            }
+            total_input += 1
+        }
+    }
+
+    let doc = load_labels(data_dir)?
+    let before_json = std.json.Value.parse(encode_labels_json(doc.clone())) catch { e => fail json_err(e) }
+
+    let rejected_set: Set<i64> = Set.new()
+    for r in doc.rejected { rejected_set.insert(r) }
+
+    let changed: Vec<i64> = []
+    for idx in 0..batch.len() {
+        let item = batch[idx]
+        let name_opt = cleaned_names[idx].clone()
+        for fid in item.faces {
+            let k = "$fid"
+            if only_unnamed && doc.names.contains(k) {
+                continue
+            }
+            let prev = doc.names.get_cloned(k)
+            let differs = prev != name_opt
+            if differs {
+                changed.push(fid)
+                let _ = doc.sources.remove(k)
+            }
+            match name_opt.clone() {
+                .Some(n) => doc.names.insert(k.clone(), move n),
+                .None => { let _ = doc.names.remove(k) },
+            }
+            if reject && !rejected_set.contains(fid) {
+                rejected_set.insert(fid)
+                doc.rejected.push(fid)
+            }
+        }
+    }
+
+    let after_json = std.json.Value.parse(encode_labels_json(doc.clone())) catch { e => fail json_err(e) }
+    let d = diff_docs(before_json, after_json)
+    let hist_id: Option<i64> = if d.len() > 0 {
+        save_labels(data_dir, doc)?
+        let changes: Map<str, std.json.Value> = Map.new()
+        changes.insert("labels", move d)
+        let counts: Map<str, i64> = Map.new()
+        counts.insert("faces", changed.len().to_i64())
+        let desc = if !action_label.is_empty() { action_label } else { "Updated ${changed.len()} face labels" }
+        let entry = append_history_entry(data_dir, "change", desc, "", .None, counts, changed.clone(), changes)?
+        .Some(entry.id)
+    } else {
+        .None
+    }
+
+    LabelApplyResult { changed, total_faces: total_input, history_id: hist_id }
+}
+
+// --- Photo caption & date editing (parity with `api_photo_edit.py`) ---
+
+pub fn contains_year_1800_2099(s: str) -> bool {
+    let n = s.len()
+    if n < 4 { return false }
+    for i in 0..(n - 3) {
+        let prev_digit = i > 0 && s.byte(i - 1) >= '0' && s.byte(i - 1) <= '9'
+        let next_digit = (i + 4) < n && s.byte(i + 4) >= '0' && s.byte(i + 4) <= '9'
+        if prev_digit || next_digit { continue }
+        let b0 = s.byte(i)
+        let b1 = s.byte(i + 1)
+        let b2 = s.byte(i + 2)
+        let b3 = s.byte(i + 3)
+        if b2 < '0' || b2 > '9' || b3 < '0' || b3 > '9' { continue }
+        if (b0 == '1' && (b1 == '8' || b1 == '9')) || (b0 == '2' && b1 == '0') {
+            return true
+        }
+    }
+    false
+}
+
+pub fn clean_caption(raw: str) -> str fails { Error } {
+    let norm = raw.replace("\r\n", "\n").replace("\r", "\n").trim()
+    if norm.len() > 2000 {
+        fail .Invalid { message: "Caption is too long (max 2000 characters)." }
+    }
+    norm
+}
+
+pub fn clean_date_text(raw: str) -> str fails { Error } {
+    let norm = collapse_ws(raw)
+    if norm.len() > 80 {
+        fail .Invalid { message: "Date is too long (max 80 characters)." }
+    }
+    norm
+}
+
+pub struct PhotoEditResult {
+    pub changed: bool
+    pub path: str
+    pub caption: str
+    pub date: str
+    pub date_source: str
+}
+
+/// Edit a photo's caption and/or date in `photos.json` with exact `date_source`/`date_file` semantics.
+pub fn edit_photo_record(
+    cfg: AppConfig,
+    path: str,
+    new_caption: Option<str>,
+    new_date: Option<str>,
+) -> PhotoEditResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if path.trim().is_empty() {
+        fail .Invalid { message: "Choose a photo." }
+    }
+    if new_caption.is_none() && new_date.is_none() {
+        fail .Invalid { message: "Nothing to edit." }
+    }
+
+    let cleaned_cap: Option<str> = match new_caption {
+        .Some(c) => .Some(clean_caption(c)?),
+        .None => .None,
+    }
+    let cleaned_date: Option<str> = match new_date {
+        .Some(d) => .Some(clean_date_text(d)?),
+        .None => .None,
+    }
+
+    let items = load_photos(cfg)?
+    let target_idx: Option<u64> = .None
+    for i in 0..items.len() {
+        if items[i].path == path {
+            target_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = target_idx else {
+        fail .NotFound { message: "Photo not found: $path" }
+    }
+
+    let before_json = std.json.Value.parse(encode_photos_json(items.view_of())) catch { e => fail json_err(e) }
+    let rec = items[idx].clone()
+
+    let cap_changed = if cleaned_cap is .Some(c) { c != rec.caption } else { false }
+    let date_changed = if cleaned_date is .Some(d) { d != rec.date } else { false }
+    if !cap_changed && !date_changed {
+        return PhotoEditResult {
+            changed: false,
+            path: rec.path,
+            caption: rec.caption,
+            date: rec.date,
+            date_source: rec.date_source,
+        }
+    }
+
+    if cleaned_cap is .Some(c) {
+        rec.caption = c
+    }
+    if cleaned_date is .Some(d0) {
+        let d = d0
+        let yours = rec.date_source == "you"
+        if contains_year_1800_2099(d) {
+            if !rec.date.is_empty() && !yours && rec.date_file.is_empty() {
+                rec.date_file = rec.date.clone()
+            }
+            rec.date = d
+            rec.date_source = "you"
+        } else if yours {
+            if d.is_empty() {
+                rec.date = rec.date_file.clone()
+            } else {
+                rec.date = d
+            }
+            rec.date_source = ""
+            rec.date_file = ""
+        } else {
+            rec.date = d
+        }
+    }
+
+    items[idx] = rec.clone()
+    save_photos(cfg.data, items.view_of())?
+
+    let after_json = std.json.Value.parse(encode_photos_json(items.view_of())) catch { e => fail json_err(e) }
+    let diff = diff_photos_values(before_json, after_json)
+    if diff.len() > 0 {
+        let changes: Map<str, std.json.Value> = Map.new()
+        changes.insert("photos", move diff)
+        let counts: Map<str, i64> = Map.new()
+        counts.insert("photos", 1)
+        let leaf = std.path.file_name(path) ?? path.clone()
+        let _ = append_history_entry(cfg.data, "change", "Edited $leaf", "", .None, counts, [], changes)?
+    }
+
+    PhotoEditResult {
+        changed: true,
+        path: rec.path,
+        caption: rec.caption,
+        date: rec.date,
+        date_source: rec.date_source,
+    }
+}
+
+// --- Photo removal & restoration (parity with `api_remove.py`) ---
+
+priv fn unique_dest_path(dest: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }) { return dest.clone() }
+    let parent = std.path.parent(dest) ?? ""
+    let fname = std.path.file_name(dest) ?? dest.clone()
+    let (stem, suffix) = match try std.path.extension(fname) {
+        .Ok(ext) => {
+            let cut = fname.len() - ext.len() - 1
+            (fname[0..cut].clone(), ".${ext}")
+        },
+        .Err(_) => (fname, ""),
+    }
+    loop (n: u64 = 2) {
+        let cand_name = "$stem ($n)$suffix"
+        let cand = if parent.is_empty() { cand_name } else { std.path.join(parent, cand_name) }
+        if !(std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }) { break cand }
+        continue(n + 1)
+    }
+}
+
+pub fn load_removed_photos(data_dir: str) -> Vec<RemovedPhotoRecord> needs { std.sys.Fs } {
+    let path = std.path.join(data_dir, "removed-photos.json")
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    let val = std.json.Value.parse(text) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<RemovedPhotoRecord> = []
+    for i in 0..val.len() {
+        if val.at_view(i) is .Some(ev) {
+            let owned = ev.to_owned()
+            let moved_to: Option<str> = if owned.get_view("moved_to") is .Some(mv) { mv.as_str() } else { .None }
+            let rec = if owned.get_view("record") is .Some(rv) {
+                parse_photo_record(rv.to_owned())
+            } else {
+                PhotoRecord { path: json_str_or(owned, "path", "") }
+            }
+            let names: Map<str, Option<str>> = Map.new()
+            if owned.get_view("names") is .Some(nv) {
+                match nv.to_owned() {
+                    .Object { keys, values } => {
+                        for j in 0..keys.len() {
+                            names.insert(keys[j].clone(), values[j].as_str())
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            let sources: Map<str, Option<str>> = Map.new()
+            if owned.get_view("sources") is .Some(sv) {
+                match sv.to_owned() {
+                    .Object { keys, values } => {
+                        for j in 0..keys.len() {
+                            sources.insert(keys[j].clone(), values[j].as_str())
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            out.push(RemovedPhotoRecord {
+                path: json_str_or(owned, "path", ""),
+                moved_to,
+                index: json_i64_or(owned, "index", 0),
+                record: move rec,
+                names,
+                sources,
+                removed: json_str_or(owned, "removed", ""),
+            })
+        }
+    }
+    out
+}
+
+pub fn save_removed_photos(data_dir: str, entries: [RemovedPhotoRecord]) needs { std.sys.Fs } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..entries.len() {
+        if i > 0 { out.push_byte(',') }
+        let e = entries[i]
+        out.push_str("{\"path\":")
+        push_json_str(mut out, e.path)
+        out.push_str(",\"moved_to\":")
+        match e.moved_to {
+            .Some(m) => push_json_str(mut out, m),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"index\":")
+        out.push_i64(e.index)
+        out.push_str(",\"record\":")
+        encode_photo_record(e.record, mut out)
+        out.push_str(",\"names\":{")
+        let nf = true
+        for k in e.names.keys_view() {
+            if e.names.get_cloned(k) is .Some(vopt) {
+                if !nf { out.push_byte(',') }
+                push_json_str(mut out, k)
+                out.push_byte(':')
+                match vopt {
+                    .Some(v) => push_json_str(mut out, v),
+                    .None => out.push_str("null"),
+                }
+                nf = false
+            }
+        }
+        out.push_str("},\"sources\":{")
+        let sf = true
+        for k in e.sources.keys_view() {
+            if e.sources.get_cloned(k) is .Some(vopt) {
+                if !sf { out.push_byte(',') }
+                push_json_str(mut out, k)
+                out.push_byte(':')
+                match vopt {
+                    .Some(v) => push_json_str(mut out, v),
+                    .None => out.push_str("null"),
+                }
+                sf = false
+            }
+        }
+        out.push_str("},\"removed\":")
+        push_json_str(mut out, e.removed)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    let compact = out.to_str() ?? "[]"
+    let pretty = std.json.format_pretty_with(compact, std.json.PrettyOptions { indent: 1 }) catch { std.json.Bad { .. } => compact }
+    let path = std.path.join(data_dir, "removed-photos.json")
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(pretty)) catch { e => fail io_err(e) }
+}
+
+/// Remove photos from the library: moves files into `<library>/Removed photos/`, removes from
+/// `photos.json`, marks their faces `_ignore`, and prepends entries to `removed-photos.json`.
+pub fn remove_photos(cfg: AppConfig, paths: [str], faces: [FaceRecord]) -> (Vec<str>, u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let unique_paths: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in paths {
+        let t = p.trim()
+        if !t.is_empty() && !seen.contains(t) {
+            seen.insert(t.clone())
+            unique_paths.push(move t)
+        }
+    }
+    if unique_paths.is_empty() {
+        fail .Invalid { message: "Choose a photo." }
+    }
+
+    let items = load_photos(cfg)?
+    let by_p: Map<str, (u64, PhotoRecord)> = Map.new()
+    for i in 0..items.len() {
+        by_p.insert(items[i].path.clone(), (i, items[i].clone()))
+    }
+    for p in unique_paths {
+        if !by_p.contains(p) {
+            fail .NotFound { message: "Photo not in library: $p" }
+        }
+    }
+
+    let root_norm = std.path.normalize(std.sys.Fs.resolve(cfg.library) catch { std.sys.IoError { .. } => cfg.library.clone() })
+    let moved_pairs: Vec<(str, str)> = []
+    let moved_rel: Map<str, str> = Map.new()
+
+    // Move files with rollback on error
+    let move_ok = true
+    let move_err_msg = ""
+    for p in unique_paths {
+        let src = safe_abspath(cfg.library, p)?
+        if (std.sys.Fs.exists(src) catch { std.sys.IoError { .. } => false }) {
+            let dst_base = std.path.join(std.path.join(root_norm, "Removed photos"), p)
+            if std.path.parent_view(dst_base) is .Some(par) {
+                std.sys.Fs.make_dir_all(par.to_owned()) catch { e => { move_ok = false; move_err_msg = "$e"; break } }
+            }
+            let dst = unique_dest_path(dst_base)
+            std.sys.Fs.rename(src, dst) catch { e => { move_ok = false; move_err_msg = "$e"; break } }
+            moved_pairs.push((src.clone(), dst.clone()))
+            let rel = std.path.relative(root_norm, dst)
+            moved_rel.insert(p.clone(), move rel)
+        }
+    }
+
+    if !move_ok {
+        let k = moved_pairs.len()
+        while k > 0 {
+            k -= 1
+            let _ = (try std.sys.Fs.rename(moved_pairs[k].1, moved_pairs[k].0)).is_ok()
+        }
+        fail .Io { message: "Could not move photo: $move_err_msg" }
+    }
+
+    let before_photos = std.json.Value.parse(encode_photos_json(items.view_of())) catch { e => fail json_err(e) }
+    let remaining: Vec<PhotoRecord> = []
+    for item in items {
+        if !seen.contains(item.path) { remaining.push(item.clone()) }
+    }
+    let save_res = try save_photos(cfg.data, remaining.view_of())
+    if save_res is .Err(err) {
+        let k = moved_pairs.len()
+        while k > 0 {
+            k -= 1
+            let _ = (try std.sys.Fs.rename(moved_pairs[k].1, moved_pairs[k].0)).is_ok()
+        }
+        fail err
+    }
+
+    let labels = load_labels(cfg.data)?
+    let before_labels = std.json.Value.parse(encode_labels_json(labels.clone())) catch { e => fail json_err(e) }
+    let log_entries = load_removed_photos(cfg.data)
+    let stamp = now_local_iso()
+
+    let ids_all: Vec<i64> = []
+    let prepended: Vec<RemovedPhotoRecord> = []
+    for p in unique_paths {
+        let .Some(info) = by_p.get_cloned(p) else { continue }
+        let saved_names: Map<str, Option<str>> = Map.new()
+        let saved_sources: Map<str, Option<str>> = Map.new()
+        for f in faces {
+            if f.photo == p {
+                let fk = "${f.id}"
+                saved_names.insert(fk.clone(), labels.names.get_cloned(fk))
+                saved_sources.insert(fk.clone(), labels.sources.get_cloned(fk))
+                labels.names.insert(fk.clone(), "_ignore")
+                let _ = labels.sources.remove(fk)
+                ids_all.push(f.id)
+            }
+        }
+        prepended.push(RemovedPhotoRecord {
+            path: p.clone(),
+            moved_to: moved_rel.get_cloned(p),
+            index: info.0.to_i64(),
+            record: info.1,
+            names: move saved_names,
+            sources: move saved_sources,
+            removed: stamp.clone(),
+        })
+    }
+
+    // Newest first
+    let next_log: Vec<RemovedPhotoRecord> = []
+    let pi = prepended.len()
+    while pi > 0 {
+        pi -= 1
+        next_log.push(prepended[pi].clone())
+    }
+    for old in move log_entries { next_log.push(move old) }
+
+    save_labels(cfg.data, labels.clone())?
+    save_removed_photos(cfg.data, next_log.view_of())?
+
+    // Record non-undoable History entry
+    let after_photos = std.json.Value.parse(encode_photos_json(remaining.view_of())) catch { e => fail json_err(e) }
+    let after_labels = std.json.Value.parse(encode_labels_json(labels)) catch { e => fail json_err(e) }
+    let changes: Map<str, std.json.Value> = Map.new()
+    let pd = diff_photos_values(before_photos, after_photos)
+    if pd.len() > 0 { changes.insert("photos", move pd) }
+    let ld = diff_docs(before_labels, after_labels)
+    if ld.len() > 0 { changes.insert("labels", move ld) }
+    let counts: Map<str, i64> = Map.new()
+    counts.insert("photos", unique_paths.len().to_i64())
+    let desc = if unique_paths.len() == 1 {
+        let leaf = std.path.file_name(unique_paths[0]) ?? unique_paths[0].clone()
+        "Removed the photo $leaf"
+    } else {
+        "Removed ${unique_paths.len()} photos"
+    }
+    let _ = append_history_entry(cfg.data, "change", desc, "", .None, counts, ids_all.clone(), changes)?
+    (unique_paths, ids_all.len())
+}
+
+/// Restore previously removed photos back into the library, `photos.json`, and `labels.json`.
+pub fn restore_photos(cfg: AppConfig, paths: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let want: Set<str> = Set.new()
+    for p in paths {
+        let t = p.trim()
+        if !t.is_empty() { want.insert(move t) }
+    }
+    if want.len() == 0 { fail .Invalid { message: "Choose a photo." } }
+
+    let entries = load_removed_photos(cfg.data)
+    let todo_indices: Vec<u64> = []
+    for i in 0..entries.len() {
+        if want.contains(entries[i].path) {
+            todo_indices.push(i)
+        }
+    }
+    if todo_indices.is_empty() {
+        fail .NotFound { message: "None of those photos are in Removed photos." }
+    }
+
+    let items = load_photos(cfg)?
+    let existing_paths: Set<str> = Set.new()
+    for it in items { existing_paths.insert(it.path.clone()) }
+
+    let root_norm = std.path.normalize(std.sys.Fs.resolve(cfg.library) catch { std.sys.IoError { .. } => cfg.library.clone() })
+
+    // Pre-checks
+    for idx in todo_indices {
+        let e = entries[idx]
+        if existing_paths.contains(e.path) {
+            fail .Conflict { message: "Photo already in library: ${e.path}" }
+        }
+        let dst = safe_abspath(cfg.library, e.path)?
+        if (std.sys.Fs.exists(dst) catch { std.sys.IoError { .. } => false }) {
+            fail .Conflict { message: "Destination already exists: ${e.path}" }
+        }
+        if e.moved_to is .Some(m) {
+            let src = std.path.join(root_norm, m)
+            if !(std.sys.Fs.exists(src) catch { std.sys.IoError { .. } => false }) {
+                fail .NotFound { message: "Removed file missing: $m" }
+            }
+        }
+    }
+
+    // Move files back with rollback
+    let moved_back: Vec<(str, str)> = []
+    for idx in todo_indices {
+        let e = entries[idx]
+        if e.moved_to is .Some(m) {
+            let src = std.path.join(root_norm, m)
+            let dst = safe_abspath(cfg.library, e.path)?
+            if std.path.parent_view(dst) is .Some(par) {
+                std.sys.Fs.make_dir_all(par.to_owned()) catch { err => fail io_err(err) }
+            }
+            let r = try std.sys.Fs.rename(src, dst)
+            if r is .Err(err) {
+                let k = moved_back.len()
+                while k > 0 {
+                    k -= 1
+                    let _ = (try std.sys.Fs.rename(moved_back[k].1, moved_back[k].0)).is_ok()
+                }
+                fail io_err(err)
+            }
+            moved_back.push((src, dst))
+        }
+    }
+
+    // Reinsert records sorted by original index
+    let to_insert: Vec<RemovedPhotoRecord> = []
+    for idx in todo_indices { to_insert.push(entries[idx].clone()) }
+    to_insert.sort_by { a, b => a.index.cmp(b.index) }
+
+    let new_items = items
+    for e in to_insert {
+        let pos = std.num.min(std.num.max(0, e.index).to_u64(), new_items.len())
+        let next: Vec<PhotoRecord> = []
+        for i in 0..pos { next.push(new_items[i].clone()) }
+        next.push(e.record.clone())
+        for i in pos..new_items.len() { next.push(new_items[i].clone()) }
+        new_items = next
+    }
+    save_photos(cfg.data, new_items.view_of())?
+
+    // Restore face names only when still `_ignore`
+    let labels = load_labels(cfg.data)?
+    for e in to_insert {
+        for fk in e.names.keys_view() {
+            if (labels.names.get_cloned(fk) ?? "") != "_ignore" { continue }
+            if e.names.get_cloned(fk) is .Some(orig_opt) {
+                match orig_opt {
+                    .None => {
+                        let _ = labels.names.remove(fk)
+                        let _ = labels.sources.remove(fk)
+                    },
+                    .Some(orig) => {
+                        labels.names.insert(fk.clone(), move orig)
+                        if e.sources.get_cloned(fk) is .Some(sopt) {
+                            if sopt is .Some(s) {
+                                if !s.is_empty() { labels.sources.insert(fk.clone(), move s) }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+    save_labels(cfg.data, labels)?
+
+    let done_idx_set: Set<u64> = Set.new()
+    for idx in todo_indices { done_idx_set.insert(idx) }
+    let remaining_log: Vec<RemovedPhotoRecord> = []
+    for i in 0..entries.len() {
+        if !done_idx_set.contains(i) { remaining_log.push(entries[i].clone()) }
+    }
+    save_removed_photos(cfg.data, remaining_log.view_of())?
+
+    let restored_paths: Vec<str> = []
+    for e in to_insert { restored_paths.push(e.path.clone()) }
+    restored_paths
+}

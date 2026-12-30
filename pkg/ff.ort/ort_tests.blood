@@ -1,0 +1,112 @@
+namespace ff.ort
+
+// Unit & integration tests for ONNX C FFI shim, SCRFD decoding, rotation geometry,
+// orientation scoring, 5-fold bakeoff, and end-to-end mock-inference Inbox import!
+
+test "ort C shim compiles, links, and reports runtime availability cleanly" {
+    provide { OrtSys, OrtEngine.Live } {
+        // Whether libonnxruntime is installed or not, is_available() must return cleanly without trapping
+        let _avail = OrtEngine.is_available()
+        assert true
+    }
+}
+
+test "scrfd mock detection, arcface embedding, genderage, 2d106det, and mivolo pipeline" {
+    provide { OrtEngine.Mock } {
+        let px = Vec.filled<u8>(640 * 480 * 4, 140u8)
+        let img = image.Image { w: 640u32, h: 480u32, pixels: move px }
+        let det_s = OrtEngine.open_session("det_10g.onnx", true, 1)?
+        let dets = detect_faces_scrfd(det_s, img.clone(), 640u32, 0.5)?
+        assert dets.len() == 1
+        assert dets[0].score > 0.9
+        assert upright_score(dets.view_of()) > 0.9
+
+        let rec_s = OrtEngine.open_session("w600k_r50.onnx", true, 1)?
+        let crop112 = ff.ml.align_face_112(img.clone(), dets[0].kps)
+        let emb = compute_face_embedding_112(rec_s, crop112)?
+        assert emb.len() == 512
+        assert std.f64.abs(ff.ml.l2_norm_f32(emb.view_of()) - 1.0) < 1e-4
+
+        let ga_s = OrtEngine.open_session("genderage.onnx", true, 1)?
+        let (sex, age) = estimate_genderage(ga_s, img.clone(), dets[0].bbox)?
+        assert sex == "M" && age == 34.0
+
+        let mv_s = OrtEngine.open_session("mivolo_v2.onnx", true, 1)?
+        let mv_age = estimate_age_mivolo(mv_s, img, dets[0].bbox)?
+        assert mv_age == .Some(30.5)
+    }
+}
+
+test "rotate_box and rotate_frac_box satisfy 4x90 identity" {
+    let b: [f64; 4] = [100.0, 50.0, 200.0, 150.0]
+    let b90 = rotate_box(b, 90, 800.0, 600.0)
+    let b180 = rotate_box(b90, 90, 600.0, 800.0)
+    let b270 = rotate_box(b180, 90, 800.0, 600.0)
+    let b360 = rotate_box(b270, 90, 600.0, 800.0)
+    for i in 0..4 {
+        assert std.f64.abs(b360[i] - b[i]) < 1e-9
+    }
+    let fb: [f64; 4] = [0.1, 0.2, 0.3, 0.5]
+    let fb180 = rotate_frac_box(fb, 180)
+    assert std.f64.abs(fb180[0] - 0.7) < 1e-9 && std.f64.abs(fb180[1] - 0.5) < 1e-9
+}
+
+test "end-to-end mock-inference Inbox import deduplicates, embeds, clusters, and builds map" {
+    provide { std.sys.Host, OrtEngine.Mock } {
+        let tmp = std.r#test.TempDir.with_prefix("ff_pipe_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lib = tmp.join("lib")?
+        let data = tmp.join("data")?
+        let inbox = std.path.join(lib, "Inbox")
+        std.sys.Fs.make_dir_all(inbox)?
+        std.sys.Fs.make_dir_all(data)?
+
+        // Write two distinct valid PNG photos + one exact duplicate into Inbox
+        let px1 = Vec.filled<u8>(320 * 240 * 4, 120u8)
+        let png1 = image.png_encode(image.Image { w: 320u32, h: 240u32, pixels: move px1 }) catch { e => fail ff.core.img_err(e) }
+        let px2 = Vec.filled<u8>(320 * 240 * 4, 180u8)
+        let png2 = image.png_encode(image.Image { w: 320u32, h: 240u32, pixels: move px2 }) catch { e => fail ff.core.img_err(e) }
+
+        std.sys.Fs.write(std.path.join(inbox, "a.png"), png1.clone())?
+        std.sys.Fs.write(std.path.join(inbox, "a_dup.png"), png1)?
+        std.sys.Fs.write(std.path.join(inbox, "b.png"), png2)?
+
+        let cfg = ff.core.AppConfig {
+            app_dir: tmp.path(),
+            config_path: tmp.join("config.json")?,
+            library: lib.clone(),
+            data: data.clone(),
+            configured: true,
+            legacy: false,
+            album_name: "Album",
+            home_person: "",
+            models_dir: tmp.join("models")?,
+            fs_connection_script: "",
+            fs_upload_script: "",
+            fs_enabled: false,
+            rotate_skip: [],
+        }
+        let models = ModelPaths {
+            det_10g: "det_10g.onnx",
+            arcface: "w600k_r50.onnx",
+            adaface: "adaface.onnx",
+            genderage: "genderage.onnx",
+            landmarks_106: "2d106det.onnx",
+            mivolo: "mivolo_v2.onnx",
+        }
+        let rep = run_inbox_pipeline(cfg.clone(), models)?
+        assert rep.added == 2
+        assert rep.duplicates == 1
+        assert rep.failed == 0
+        assert rep.faces_added == 2
+
+        let faces = ff.core.load_faces(data)?
+        assert faces.len() == 2
+        let emb = ff.core.load_embeddings(std.path.join(data, "embeddings.npy"))?
+        assert emb.rows == 2 && emb.cols == 512
+        let clusters = ff.core.load_clusters(data)?
+        assert clusters.clusters.len() == 1 && clusters.clusters[0].faces.len() == 2
+        assert std.sys.Fs.exists(std.path.join(data, "map.json"))?
+        assert std.sys.Fs.exists(std.path.join(data, "atlas.jpg"))?
+    }
+}

@@ -1,0 +1,167 @@
+namespace ff.fs
+
+// Non-destructive hiding of unlinked FamilySearch tag-import people without removing
+// their identities, tags, or labels (parity with `familysearch_cleanup.py`).
+
+pub struct CleanupReport {
+    pub at: str
+    pub import_run: str
+    pub hidden: Vec<str> = []
+    pub kept: Vec<str> = []
+    pub ambiguous: Vec<str> = []
+}
+
+/// People who appear on at least one non-FamilySearch album photo.
+pub fn album_names(
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    labels: ff.core.LabelsDoc,
+) -> Set<str> {
+    let fs_photos: Set<str> = Set.new()
+    for p in photos {
+        if p.is_familysearch() { fs_photos.insert(p.path.clone()) }
+    }
+    let out: Set<str> = Set.new()
+    for f in faces {
+        if fs_photos.contains(f.photo) { continue }
+        if labels.names.get_view("${f.id}") is .Some(nm) {
+            let s = nm.to_owned()
+            if !s.is_empty() && s != "_ignore" {
+                out.insert(move s)
+            }
+        }
+    }
+    out
+}
+
+/// People protected from hiding: everyone in `tree.json` or with album photos, expanded by shared FS ID or alias.
+pub fn protected_names(
+    identities: ff.core.PeopleDoc,
+    tree: ff.core.TreeDoc,
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    labels: ff.core.LabelsDoc,
+) -> Set<str> {
+    let base = album_names(photos, faces, labels)
+    for n in tree.people.keys_view() { base.insert(n.clone()) }
+
+    let protected_pids: Set<str> = Set.new()
+    let protected_keys: Set<str> = Set.new()
+    for n in base.items_view() {
+        let k = ff.core.norm_key(n)
+        if !k.is_empty() { protected_keys.insert(move k) }
+        if identities.entries.get_view(n) is .Some(info) {
+            let pid = ff.core.ascii_upper(info.familysearch_id.trim())
+            if !pid.is_empty() { protected_pids.insert(move pid) }
+            for a in info.aliases {
+                let ak = ff.core.norm_key(a)
+                if !ak.is_empty() { protected_keys.insert(move ak) }
+            }
+        }
+    }
+
+    let out = base
+    for name in identities.entries.keys_view() {
+        if out.contains(name) { continue }
+        if identities.entries.get_view(name) is .Some(info) {
+            let pid = ff.core.ascii_upper(info.familysearch_id.trim())
+            let matched = !pid.is_empty() && protected_pids.contains(pid)
+            if !matched {
+                for a in info.aliases {
+                    if protected_keys.contains(ff.core.norm_key(a)) { matched = true }
+                }
+            }
+            if matched { out.insert(name.clone()) }
+        }
+    }
+    out
+}
+
+/// Dynamic set of currently hidden tag-import people (protected people automatically reappear).
+pub fn hidden_names(
+    identities: ff.core.PeopleDoc,
+    tree: ff.core.TreeDoc,
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    labels: ff.core.LabelsDoc,
+) -> Set<str> {
+    let prot = protected_names(identities.clone(), tree, photos, faces, labels)
+    let out: Set<str> = Set.new()
+    for name in identities.entries.keys_view() {
+        if prot.contains(name) { continue }
+        if identities.entries.get_view(name) is .Some(info) {
+            if info.has_hidden_tag_import {
+                out.insert(name.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Mark unlinked newly imported people as hidden without modifying labels or photos.
+pub fn hide_unlinked(
+    identities_in: ff.core.PeopleDoc,
+    tree: ff.core.TreeDoc,
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    labels: ff.core.LabelsDoc,
+    new_people: [NewTagPerson],
+    import_run: str,
+    at: str,
+) -> (ff.core.PeopleDoc, CleanupReport) {
+    let updated = identities_in.clone()
+    let prot = protected_names(identities_in.clone(), tree, photos, faces, labels)
+    let report = CleanupReport { at: at.clone(), import_run: import_run.clone() }
+
+    for np in new_people {
+        let owners: Vec<str> = []
+        if np.person_id is .Some(pid0) {
+            let pid = ff.core.ascii_upper(pid0.trim())
+            for owner in updated.entries.keys_view() {
+                if updated.entries.get_view(owner) is .Some(info) {
+                    if ff.core.ascii_upper(info.familysearch_id.trim()) == pid {
+                        owners.push(owner.clone())
+                    }
+                }
+            }
+        } else {
+            let key = ff.core.norm_key(np.name)
+            for owner in updated.entries.keys_view() {
+                if owner == np.name || ff.core.norm_key(owner) == key {
+                    owners.push(owner.clone())
+                } else if updated.entries.get_view(owner) is .Some(info) {
+                    let hit = false
+                    for a in info.aliases {
+                        if ff.core.norm_key(a) == key { hit = true }
+                    }
+                    if hit { owners.push(owner.clone()) }
+                }
+            }
+        }
+
+        if owners.len() > 1 {
+            report.ambiguous.push(np.name.clone())
+            continue
+        }
+        if owners.is_empty() { continue }
+        let owner = owners[0].clone()
+        if prot.contains(owner) {
+            if !report.kept.contains(owner) { report.kept.push(move owner) }
+            continue
+        }
+        if updated.entries.get_cloned(owner) is .Some(info) {
+            info.has_hidden_tag_import = true
+            info.hidden_tag_import = ff.core.HiddenTagInfo {
+                reason: "Unlinked FamilySearch tag import",
+                import_run: import_run.clone(),
+                hidden_at: at.clone(),
+            }
+            updated.entries.insert(owner.clone(), move info)
+            if !report.hidden.contains(owner) { report.hidden.push(move owner) }
+        }
+    }
+    report.hidden.sort()
+    report.kept.sort()
+    report.ambiguous.sort()
+    (updated, report)
+}

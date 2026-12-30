@@ -1,0 +1,172 @@
+namespace ff.fs
+
+// Person links on source photos are review clues, not face identities (parity with `familysearch_hints.py`).
+
+@derive(std.Eq, std.Show)
+pub struct SourceHint {
+    pub name: str
+    pub familysearch_id: str = ""
+    pub photos: u64 = 1
+}
+
+/// Map unique FamilySearch IDs (skipping duplicates) to library person names.
+pub fn unique_people_by_id(identities: ff.core.PeopleDoc) -> Map<str, str> {
+    let counts: Map<str, u64> = Map.new()
+    let owner: Map<str, str> = Map.new()
+    for name in identities.entries.keys_view() {
+        if identities.entries.get_view(name) is .Some(info) {
+            let pid = ff.core.ascii_upper(info.familysearch_id.trim())
+            if !pid.is_empty() {
+                let c = counts.get_cloned(pid) ?? 0
+                counts.insert(pid.clone(), c + 1)
+                owner.insert(move pid, name.clone())
+            }
+        }
+    }
+    let out: Map<str, str> = Map.new()
+    for pid in owner.keys_view() {
+        if (counts.get_cloned(pid) ?? 0) == 1 {
+            if owner.get_cloned(pid) is .Some(n) {
+                out.insert(pid.clone(), move n)
+            }
+        }
+    }
+    out
+}
+
+/// Build a unique casefolded alias -> owner lookup (excluding ambiguous aliases).
+pub fn unique_alias_map(identities: ff.core.PeopleDoc) -> Map<str, str> {
+    let owners: Map<str, Set<str>> = Map.new()
+    for name in identities.entries.keys_view() {
+        let k0 = ff.core.norm_key(name)
+        if !k0.is_empty() {
+            let s = owners.get_cloned(k0) ?? Set.new()
+            s.insert(name.clone())
+            owners.insert(move k0, move s)
+        }
+        if identities.entries.get_view(name) is .Some(info) {
+            for a in info.aliases {
+                let ka = ff.core.norm_key(a)
+                if !ka.is_empty() {
+                    let s = owners.get_cloned(ka) ?? Set.new()
+                    s.insert(name.clone())
+                    owners.insert(move ka, move s)
+                }
+            }
+        }
+    }
+    let out: Map<str, str> = Map.new()
+    for k in owners.keys_view() {
+        if owners.get_view(k) is .Some(s) {
+            if s.len() == 1 {
+                for nm in s.items_view() {
+                    out.insert(k.clone(), nm.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract per-photo source person hints for FamilySearch photos.
+pub fn photo_name_hints(
+    photos: [ff.core.PhotoRecord],
+    identities: ff.core.PeopleDoc,
+    allowed_names: Option<Set<str>>,
+) -> Map<str, Vec<SourceHint>> {
+    let by_id = unique_people_by_id(identities.clone())
+    let by_alias = unique_alias_map(identities.clone())
+    let out: Map<str, Vec<SourceHint>> = Map.new()
+
+    for photo in photos {
+        if photo.source != "FamilySearch" { continue }
+        let hints: Vec<SourceHint> = []
+        let seen_names: Set<str> = Set.new()
+        for tag in photo.tags {
+            let raw_pid = ff.core.ascii_upper(tag.familysearch_id.trim())
+            let pid = if ff.core.is_valid_fs_pid(raw_pid) { raw_pid } else { "" }
+            let resolved = if !pid.is_empty() && by_id.contains(pid) {
+                by_id.get_cloned(pid) ?? ""
+            } else if !tag.resolved.trim().is_empty() {
+                let r = tag.resolved.trim()
+                if identities.entries.contains(r) {
+                    r
+                } else {
+                    by_alias.get_cloned(ff.core.norm_key(r)) ?? r
+                }
+            } else {
+                ""
+            }
+            if resolved.is_empty() || resolved == "_ignore" { continue }
+            if allowed_names is .Some(allowed) {
+                if !allowed.contains(resolved) { continue }
+            }
+            if seen_names.contains(resolved) { continue }
+            seen_names.insert(resolved.clone())
+            let final_pid = if !pid.is_empty() {
+                pid
+            } else if identities.entries.get_view(resolved) is .Some(info) {
+                let ip = ff.core.ascii_upper(info.familysearch_id.trim())
+                if ff.core.is_valid_fs_pid(ip) { ip } else { "" }
+            } else {
+                ""
+            }
+            hints.push(SourceHint { name: move resolved, familysearch_id: move final_pid, photos: 1 })
+        }
+        if !hints.is_empty() {
+            out.insert(photo.path.clone(), move hints)
+        }
+    }
+    out
+}
+
+/// Count distinct source photos per hinted person across a group of face IDs.
+pub fn group_source_hints(
+    face_ids: [i64],
+    faces: [ff.core.FaceRecord],
+    photo_hints: Map<str, Vec<SourceHint>>,
+    limit: u64,
+) -> Vec<SourceHint> {
+    let unique_photos: Set<str> = Set.new()
+    for fid in face_ids {
+        if fid >= 0 && fid.to_u64() < faces.len() {
+            unique_photos.insert(faces[fid.to_u64()].photo.clone())
+        }
+    }
+
+    let counts: Map<str, u64> = Map.new()
+    let info_map: Map<str, (str, str)> = Map.new()
+    for ppath in unique_photos.items_view() {
+        let .Some(hints) = photo_hints.get_view(ppath) else { continue }
+        let photo_seen: Set<str> = Set.new()
+        for h in hints {
+            let key = if !h.familysearch_id.is_empty() { h.familysearch_id.clone() } else { h.name.clone() }
+            if photo_seen.contains(key) { continue }
+            photo_seen.insert(key.clone())
+            let c = counts.get_cloned(key) ?? 0
+            counts.insert(key.clone(), c + 1)
+            if !info_map.contains(key) {
+                info_map.insert(move key, (h.name.clone(), h.familysearch_id.clone()))
+            }
+        }
+    }
+
+    let rows: Vec<SourceHint> = []
+    for key in counts.keys_view() {
+        if info_map.get_cloned(key) is .Some(pair) {
+            rows.push(SourceHint {
+                name: pair.0,
+                familysearch_id: pair.1,
+                photos: counts.get_cloned(key) ?? 0,
+            })
+        }
+    }
+    rows.sort_by { a, b =>
+        let c = b.photos.cmp(a.photos)
+        if c is .Equal { ff.core.ascii_lower(a.name).cmp(ff.core.ascii_lower(b.name)) } else { c }
+    }
+    if rows.len() > limit {
+        rows.truncate(limit)
+    }
+    rows
+}

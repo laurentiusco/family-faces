@@ -1,0 +1,863 @@
+namespace ff.ui
+
+// Portraits, Face similarity, Gallery, Timeline, Map (`ui.canvas`), Family tree (`ui.canvas` + sidebar),
+// Imports & Import batch, and History screens.
+
+pub fn draw_portraits(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+
+    // Count clear frontal portrait faces per visible person
+    let clear_counts: Map<str, u64> = Map.new()
+    for f in s.faces {
+        if s.labels.names.get_view("${f.id}") is .Some(nv) {
+            let nm = nv.to_owned()
+            if nm.is_empty() || nm == "_ignore" || s.hidden.contains(nm) { continue }
+            let is_good = if s.attrs.get_view("${f.id}") is .Some(a) {
+                ff.ml.is_good_portrait_face(f, a.clone())
+            } else { true }
+            if is_good {
+                let next_c = (clear_counts.get_cloned(nm) ?? 0) + 1
+                clear_counts.insert(move nm, next_c)
+            }
+        }
+    }
+
+    let people: Vec<(str, u64)> = []
+    for n in clear_counts.keys_view() {
+        people.push((n.clone(), clear_counts.get_cloned(n) ?? 0))
+    }
+    people.sort_by { a, b =>
+        if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else if a.0 < b.0 { .Less } else { .Greater }
+    }
+
+    if people.is_empty() {
+        draw_empty_state(mut v, p, "port-empty", "No clear portraits yet", "Name faces across your album to build age-band and generational portraits.")
+        return
+    }
+
+    v.grid("port-grid", ui.Box { w: .Fill, gap: 12.0 }, [
+        ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+    ]) { mut v =>
+        let lim = std.num.min(people.len(), 60u64)
+        for i in 0..lim {
+            let nm = people[i].0.clone()
+            let cnt = people[i].1
+            let rep = s.person_rep_face.get_cloned(nm) ?? -1
+            v.row("pt-$i", ui.Box { w: .Fill, gap: 12.0, align: .Center, style: card_st }) { mut v =>
+                v.on_click(.Navigate { route: .PersonPortraits { name: nm.clone() } })
+                draw_face_thumb(mut v, s, p, "ptt-$i", rep, 60.0, false, nm.clone())
+                v.col("pti-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text("ptn-$i", nm, title_st)
+                    v.text("ptc-$i", "$cnt clear portrait(s)", muted_st)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_person_portraits(s: AppState, p: Palette, name: str, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let sub_st = style_subcard(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let btn = style_btn(mut v, p)
+
+    v.row("pp-top", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.button_styled("pp-back", "← Back to $name", btn, .Navigate { route: .PersonDetail { name: name.clone() } })
+        v.button_styled("pp-sim", "Compare in Face similarity", btn, .Navigate { route: .FaceSimilarity })
+    }
+
+    // Age bands
+    let bands = ff.ml.portrait_age_bands()
+    v.col("pp-bands", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+        v.text("ppb-h", "Portraits by age band", title_st)
+        for bi in 0..bands.len() {
+            let b = bands[bi].clone()
+            let bfids: Vec<i64> = []
+            for f in s.faces {
+                if (s.labels.names.get_cloned("${f.id}") ?? "") != name { continue }
+                if s.attrs.get_view("${f.id}") is .Some(a) {
+                    if a.age >= b.lo && a.age <= b.hi { bfids.push(f.id) }
+                }
+            }
+            if bfids.is_empty() { continue }
+            v.col("ppb-$bi", ui.Box { w: .Fill, gap: 8.0, style: sub_st }) { mut v =>
+                v.text("ppbl-$bi", "${b.label} (${bfids.len()} face(s))", body_st)
+                v.row("ppbr-$bi", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    let lim = std.num.min(bfids.len(), 8u64)
+                    for j in 0..lim {
+                        draw_face_thumb(mut v, s, p, "ppbt-$bi-$j", bfids[j], 64.0, false, name.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    // Generational levels in family tree
+    let levels = ff.ml.family_generation_levels(s.tree.clone(), name)
+    if !levels.is_empty() {
+        v.col("pp-gen", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+            v.text("ppg-h", "Generational resemblance tree", title_st)
+            for li in 0..levels.len() {
+                let lv = levels[li].clone()
+                v.col("ppgl-$li", ui.Box { w: .Fill, gap: 6.0, style: sub_st }) { mut v =>
+                    v.text("ppglt-$li", "${lv.label} (${lv.members.len()})", muted_st)
+                    v.row("ppglr-$li", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        let mlim = std.num.min(lv.members.len(), 8u64)
+                        for mi in 0..mlim {
+                            let m = lv.members[mi].clone()
+                            v.button_styled("ppgm-$li-$mi", m.clone(), btn, .Navigate { route: .PersonPortraits { name: m } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_face_similarity(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let sub_st = style_subcard(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let score_st = style_text(mut v, p.accent, font_score())
+    let err_st = style_text(mut v, p.danger, font_body())
+    let btn = style_btn(mut v, p)
+    let fld = style_field(mut v, p)
+
+    let (amin, amax) = face_sim_window_bounds(s.face_sim.clone())
+    let span = s.face_sim.window_span
+    let win_lbl = if span == 121 { "All ages (0–120)" } else { "Ages $amin–$amax" }
+
+    // Controls card
+    v.col("fs-ctrl", ui.Box { w: .Fill, gap: 12.0, style: card_st }) { mut v =>
+        v.row("fs-people", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+            v.col("fs-rcol", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("fs-rlbl", "Reference person", muted_st)
+                v.field("fs-ref", "Type a named person…", s.face_sim.reference.clone(), ui.FieldSpec {
+                    w: .Fill, h: .Fixed { pt: 36.0 }, style: fld,
+                }) { move t => .FaceSimSetRef { text: move t } }
+            }
+            v.col("fs-ccol", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("fs-clbl", "Compare against (optional)", muted_st)
+                v.field("fs-cand", "All other people…", s.face_sim.candidate.clone(), ui.FieldSpec {
+                    w: .Fill, h: .Fixed { pt: 36.0 }, style: fld,
+                }) { move t => .FaceSimSetCand { text: move t } }
+            }
+        }
+
+        // Age window span pills + Earlier / Later steppers
+        v.row("fs-win", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.text("fsw-l", "Window:", muted_st)
+            draw_filter_chip(mut v, p, "fsp-1", "1y", span == 1, .FaceSimSetSpan { span: 1 })
+            draw_filter_chip(mut v, p, "fsp-3", "3y", span == 3, .FaceSimSetSpan { span: 3 })
+            draw_filter_chip(mut v, p, "fsp-5", "5y", span == 5, .FaceSimSetSpan { span: 5 })
+            draw_filter_chip(mut v, p, "fsp-10", "10y", span == 10, .FaceSimSetSpan { span: 10 })
+            draw_filter_chip(mut v, p, "fsp-20", "20y", span == 20, .FaceSimSetSpan { span: 20 })
+            draw_filter_chip(mut v, p, "fsp-40", "40y", span == 40, .FaceSimSetSpan { span: 40 })
+            draw_filter_chip(mut v, p, "fsp-all", "All ages", span == 121, .FaceSimSetSpan { span: 121 })
+            v.spacer("fsw-sp", .Fill, .Hug)
+            v.button_styled("fsw-prev", "← Earlier", btn, .FaceSimStepWindow { dir: -1 })
+            v.text("fsw-cur", win_lbl, body_st)
+            v.button_styled("fsw-next", "Later →", btn, .FaceSimStepWindow { dir: 1 })
+        }
+
+        v.row("fs-mode", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.text("fsm-l", "Reference age:", muted_st)
+            draw_filter_chip(mut v, p, "fsm-all", "All ages", s.face_sim.ref_mode == "all", .FaceSimSetRefMode { mode: "all" })
+            draw_filter_chip(mut v, p, "fsm-same", "Same window", s.face_sim.ref_mode == "same", .FaceSimSetRefMode { mode: "same" })
+            v.spacer("fsm-sp", .Fill, .Hug)
+            v.button_styled("fs-fbtn", if s.face_sim.filters_open { "Hide filters" } else { "Filters" }, btn, .FaceSimToggleFilters)
+            v.button_styled("fs-rst", "Reset", btn, .FaceSimReset)
+        }
+
+        if s.face_sim.filters_open {
+            v.row("fs-extra", ui.Box { w: .Fill, gap: 8.0, style: sub_st, align: .Center }) { mut v =>
+                v.text("fse-s", "Source:", muted_st)
+                draw_filter_chip(mut v, p, "fss-alb", "Album", s.face_sim.source == "album", .FaceSimSetSource { source: "album" })
+                draw_filter_chip(mut v, p, "fss-all", "All", s.face_sim.source == "all", .FaceSimSetSource { source: "all" })
+                v.text("fse-q", "Quality:", muted_st)
+                draw_filter_chip(mut v, p, "fsq-clr", "Clear faces", s.face_sim.quality == "clear", .FaceSimSetQuality { quality: "clear" })
+                draw_filter_chip(mut v, p, "fsq-all", "All faces", s.face_sim.quality == "all", .FaceSimSetQuality { quality: "all" })
+            }
+        }
+    }
+
+    if !s.face_sim.error.is_empty() {
+        v.text("fs-err", s.face_sim.error.clone(), err_st)
+    }
+
+    if s.face_sim.result is .Some(res) {
+        if !res.has_reference {
+            draw_empty_state(mut v, p, "fs-noref", "No reference faces found", "Check the spelling of the reference person or expand the age window.")
+            return
+        }
+        v.text("fs-summary", "${res.reference_name}: ${res.reference_faces_used} reference face(s) · ${res.total} matching people", muted_st)
+        if res.results.is_empty() {
+            draw_empty_state(mut v, p, "fs-nores", "No candidates in this age window", "Try a wider window span or switch to All ages.")
+            return
+        }
+        for i in 0..res.results.len() {
+            let row = res.results[i].clone()
+            let rep = if !row.samples.is_empty() { row.samples[0].id } else { s.person_rep_face.get_cloned(row.name) ?? -1 }
+            v.row("fsr-$i", ui.Box { w: .Fill, gap: 14.0, align: .Center, style: card_st }) { mut v =>
+                draw_face_thumb(mut v, s, p, "fsrt-$i", rep, 62.0, false, row.name.clone())
+                v.col("fsri-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text("fsrn-$i", row.name.clone(), title_st)
+                    v.text("fsrm-$i", "${row.faces_used} face(s) in window", muted_st)
+                }
+                v.text("fsrs-$i", format_pct(row.similarity), score_st)
+                v.button_styled("fsro-$i", "Open", btn, .Navigate { route: .PersonDetail { name: row.name.clone() } })
+            }
+        }
+        if res.total > res.results.len() {
+            v.button_styled("fs-more", "Show more (${res.total - res.results.len()} remaining)", btn, .FaceSimShowMore)
+        }
+    } else {
+        draw_empty_state(mut v, p, "fs-pick", "Pick a reference person", "Type a person's name above to rank facial similarity across age windows.")
+    }
+}
+
+pub fn draw_gallery(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+    let fld = style_field(mut v, p)
+
+    let page_size: i64 = 24
+    let q = ff.core.GalleryQuery {
+        selected: s.gallery.selected_people.clone(),
+        mode: s.gallery.mode.clone(),
+        source: s.gallery.source.clone(),
+        offset: s.gallery.page.to_i64() * page_size,
+        limit: page_size,
+    }
+    let res = (try ff.core.query_gallery(s.photos.view_of(), s.faces.view_of(), s.labels.names.clone(), Map.new(), q)).ok() ?? ff.core.GalleryResult {
+        photos: [], total: 0, offset: 0, limit: 24, mode: s.gallery.mode.clone(),
+        source: s.gallery.source.clone(), selected: s.gallery.selected_people.clone(),
+        people: Map.new(), total_library_photos: s.photos.len(),
+    }
+
+    // Filter toolbar
+    v.col("gal-ctrl", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+        v.row("gal-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.field("gal-inp", "Filter by person name…", s.gallery.person_input.clone(), ui.FieldSpec {
+                w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 34.0 }, style: fld,
+            }) { move t => .GallerySetInput { text: move t } }
+            v.button_styled("gal-add", "Add person", pbtn, .GalleryAddPerson { name: s.gallery.person_input.clone() })
+            draw_filter_chip(mut v, p, "gm-and", "Together (AND)", s.gallery.mode == "and", .GallerySetMode { mode: "and" })
+            draw_filter_chip(mut v, p, "gm-or", "Either (OR)", s.gallery.mode == "or", .GallerySetMode { mode: "or" })
+            draw_filter_chip(mut v, p, "gs-all", "All", s.gallery.source == "all", .GallerySetSource { source: "all" })
+            draw_filter_chip(mut v, p, "gs-alb", "Album", s.gallery.source == "album", .GallerySetSource { source: "album" })
+            draw_filter_chip(mut v, p, "gs-fs", "FamilySearch", s.gallery.source == "familysearch", .GallerySetSource { source: "familysearch" })
+            if !s.gallery.selected_people.is_empty() || s.gallery.source != "all" {
+                v.button_styled("gal-clr", "Clear", btn, .GalleryClear)
+            }
+        }
+        if !s.gallery.selected_people.is_empty() {
+            v.row("gal-sel", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                for i in 0..s.gallery.selected_people.len() {
+                    let nm = s.gallery.selected_people[i].clone()
+                    draw_filter_chip(mut v, p, "gsp-$i", "$nm ×", true, .GalleryRemovePerson { name: nm })
+                }
+            }
+        }
+        v.text("gal-cnt", "Showing ${res.photos.len()} of ${res.total} photo(s) (${res.total_library_photos} in library)", muted_st)
+    }
+
+    if res.photos.is_empty() {
+        draw_empty_state(mut v, p, "gal-empty", "No matching photos", "Adjust the person filter or source selection.")
+        return
+    }
+
+    v.grid("gal-grid", ui.Box { w: .Fill, gap: 14.0 }, [
+        ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+    ]) { mut v =>
+        for i in 0..res.photos.len() {
+            let ph = res.photos[i].clone()
+            v.col("gph-$i", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                v.on_click(.OpenPhoto { path: ph.path.clone() })
+                draw_photo_thumb(mut v, s, p, "gpht-$i", ph.path.clone(), 260.0, 174.0)
+                let cap = if ph.caption.is_empty() { ff.core.path_basename(ph.path) } else { ph.caption.clone() }
+                v.text("gphc-$i", cap, body_st)
+                let people_str = if ph.people.is_empty() { "No named people" } else { std.text.join(ph.people.clone(), ", ") }
+                v.text("gphm-$i", "${ph.date} · $people_str", muted_st)
+            }
+        }
+    }
+
+    v.row("gal-pg", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.button_styled("gal-prev", "← Previous page", btn, .GalleryPage { delta: -1 })
+        v.text("gal-pnum", "Page ${s.gallery.page + 1}", muted_st)
+        v.button_styled("gal-next", "Next page →", btn, .GalleryPage { delta: 1 })
+    }
+}
+
+pub fn draw_timeline(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let sub_st = style_subcard(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+    let fld = style_field(mut v, p)
+
+    // Filter dates by person if set
+    let pf = ff.core.fold_text(s.timeline.person_filter.trim())
+    let allowed_photos: Set<str> = Set.new()
+    if !pf.is_empty() {
+        for f in s.faces {
+            if s.labels.names.get_view("${f.id}") is .Some(nv) {
+                if ff.core.fold_text(nv.to_owned()).contains(pf) {
+                    allowed_photos.insert(f.photo.clone())
+                }
+            }
+        }
+    }
+
+    let decade_counts: Map<i64, u64> = Map.new()
+    let undated: Vec<ff.ml.PhotoDateEstimate> = []
+    let filtered: Vec<ff.ml.PhotoDateEstimate> = []
+    let max_dec: u64 = 1
+    for d in s.dates {
+        if !pf.is_empty() && !allowed_photos.contains(d.path) { continue }
+        filtered.push(d.clone())
+        if d.dated && d.year > 0 {
+            let dec = (d.year / 10) * 10
+            let nv = (decade_counts.get_cloned(dec) ?? 0) + 1
+            decade_counts.insert(dec, nv)
+            if nv > max_dec { max_dec = nv }
+        } else {
+            undated.push(d.clone())
+        }
+    }
+
+    let decades: Vec<i64> = []
+    for dk in decade_counts.keys_view() { decades.push(dk) }
+    decades.sort()
+
+    v.row("tl-bar", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        v.field("tl-pf", "Filter timeline by person…", s.timeline.person_filter.clone(), ui.FieldSpec {
+            w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 36.0 }, style: fld,
+        }) { move t => .TimelineSetPerson { text: move t } }
+        draw_filter_chip(mut v, p, "tl-all", "All decades (${filtered.len()})", s.timeline.selected_decade.is_none() && !s.timeline.show_undated, .TimelineSelectDecade { decade: .None })
+        draw_filter_chip(mut v, p, "tl-und", "Undated (${undated.len()})", s.timeline.show_undated, .TimelineToggleUndated)
+    }
+
+    // Decade bar ruler
+    if !decades.is_empty() {
+        let bar_fill = v.style(ui.Style { bg: .Some(p.accent), radius: 5.0 })
+        let bar_sel = v.style(ui.Style { bg: .Some(p.stamp), radius: 5.0 })
+        v.col("tl-ruler", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+            v.text("tlr-h", "Photos by decade", title_st)
+            v.row("tlr-bars", ui.Box { w: .Fill, gap: 10.0, align: .End }) { mut v =>
+                for i in 0..decades.len() {
+                    let dec = decades[i]
+                    let cnt = decade_counts.get_cloned(dec) ?? 0
+                    let h = std.num.max(8.0f32, (80.0 * cnt.to_f64() / max_dec.to_f64()).to_f32())
+                    let is_sel = s.timeline.selected_decade == .Some(dec)
+                    v.col("tld-$dec", ui.Box { w: .Fixed { pt: 52.0 }, gap: 4.0, align: .Center }) { mut v =>
+                        v.on_click(.TimelineSelectDecade { decade: .Some(dec) })
+                        v.text("tldc-$dec", "$cnt", muted_st)
+                        v.rect("tldb-$dec", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: h }, style: if is_sel { bar_sel } else { bar_fill } })
+                        v.text("tldl-$dec", "${dec}s", muted_st)
+                    }
+                }
+            }
+        }
+    }
+
+    // Selected decade or undated photos
+    let shown: Vec<ff.ml.PhotoDateEstimate> = []
+    if s.timeline.show_undated {
+        shown = undated
+    } else if s.timeline.selected_decade is .Some(dec) {
+        for d in filtered {
+            if d.dated && (d.year / 10) * 10 == dec { shown.push(d.clone()) }
+        }
+    } else {
+        shown = filtered
+    }
+
+    if shown.is_empty() {
+        draw_empty_state(mut v, p, "tl-empty", "No photos in this slice", "Select another decade or clear the person filter.")
+        return
+    }
+
+    let lim = std.num.min(shown.len(), 24u64)
+    for i in 0..lim {
+        let d = shown[i].clone()
+        v.row("tlp-$i", ui.Box { w: .Fill, gap: 12.0, align: .Center, style: sub_st }) { mut v =>
+            draw_photo_thumb(mut v, s, p, "tlpt-$i", d.path.clone(), 96.0, 64.0)
+            v.col("tlpi-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.text("tlpn-$i", ff.core.path_basename(d.path), body_st)
+                let lbl = if d.dated { "${d.label} (${d.source})" } else { "Undated" }
+                v.text("tlpd-$i", lbl, muted_st)
+            }
+            if !d.dated {
+                v.field("tly-$i", "YYYY", s.timeline.inline_year_draft.clone(), ui.FieldSpec {
+                    w: .Fixed { pt: 88.0 }, h: .Fixed { pt: 34.0 }, style: fld,
+                }) { move t => .TimelineSetYearDraft { text: move t } }
+                v.button_styled("tlys-$i", "Save year", pbtn, .TimelineSavePhotoYear { path: d.path.clone() })
+            }
+            v.button_styled("tlpo-$i", "Open", btn, .OpenPhoto { path: d.path.clone() })
+        }
+    }
+}
+
+pub fn draw_map(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let btn = style_btn(mut v, p)
+
+    v.row("map-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.button_styled("map-mode", if s.map_view.people_mode { "Mode: People" } else { "Mode: Every face" }, btn, .MapToggleMode)
+        v.button_styled("map-zin", "Zoom +", btn, .MapZoom { factor: 1.25f32 })
+        v.button_styled("map-zout", "Zoom −", btn, .MapZoom { factor: 0.8f32 })
+        v.text("map-cnt", "${s.map_doc.xy.len()} projected face(s)", muted_st)
+    }
+
+    if s.map_doc.xy.is_empty() {
+        draw_empty_state(mut v, p, "map-empty", "Face map not built yet", "Run `family-faces map` to project face embeddings into 2D.")
+        return
+    }
+
+    // Prepare canvas data (captured by value inside canvas_static closure)
+    let xy_pts = s.map_doc.xy.clone()
+    let zoom = s.map_view.zoom
+    let sel_p = s.map_view.selected_person.clone()
+    let dot_col = p.accent
+    let sel_col = p.stamp
+    let dim_col = p.muted
+    let labels_ref = s.labels.names.clone()
+    let canvas_st = v.style(ui.Style {
+        bg: .Some(p.card),
+        border: .Some(p.line),
+        border_w: 1.0,
+        radius: 14.0,
+        clip_children: true,
+    })
+
+    v.row("map-split", ui.Box { w: .Fill, gap: 16.0, align: .Start }) { mut v =>
+        v.canvas_static_styled("map-canvas", ui.Size { w: 740.0, h: 520.0 }, canvas_st) { mut ctx =>
+            let cx = 370.0f32
+            let cy = 260.0f32
+            let scale = 220.0f32 * zoom
+            let lim = std.num.min(xy_pts.len(), 3000u64)
+            for i in 0..lim {
+                let pt = xy_pts[i]
+                let x = cx + (pt[0].to_f32() - 0.5f32) * 2.0f32 * scale
+                let y = cy + (pt[1].to_f32() - 0.5f32) * 2.0f32 * scale
+                let nm = labels_ref.get_cloned("$i") ?? ""
+                let col = if !sel_p.is_empty() && nm == sel_p {
+                    sel_col
+                } else if !nm.is_empty() && nm != "_ignore" {
+                    dot_col
+                } else {
+                    dim_col
+                }
+                let r = if !sel_p.is_empty() && nm == sel_p { 5.0f32 } else { 2.8f32 }
+                let st = ui.canvas.StrokeStyle { width: r * 2.0f32, ink: col }
+                ctx.arc(ui.canvas.Pt.new(x, y), r, 0.0f32, 6.28318f32, st)
+            }
+        }
+
+        // Right legend sidebar
+        v.col("map-side", ui.Box { w: .Fixed { pt: 240.0 }, gap: 8.0, style: card_st }) { mut v =>
+            v.text("ms-h", "Highlight person", title_st)
+            if !s.map_view.selected_person.is_empty() {
+                v.button_box("ms-clr", "Clear highlight", .Fill, .Hug, btn, .MapSelectPerson { name: "" })
+            }
+            let names: Vec<str> = []
+            for n in s.person_rep_face.keys_view() {
+                if !s.hidden.contains(n) { names.push(n.clone()) }
+            }
+            names.sort()
+            let nlim = std.num.min(names.len(), 20u64)
+            for i in 0..nlim {
+                let nm = names[i].clone()
+                draw_filter_chip(mut v, p, "mp-$i", nm.clone(), s.map_view.selected_person == nm, .MapSelectPerson { name: nm })
+            }
+        }
+    }
+}
+
+pub fn draw_tree(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let sub_st = style_subcard(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+    let dbtn = style_btn_danger(mut v, p)
+    let fld = style_field(mut v, p)
+
+    let visible = tree_visible_names(s.tree.clone(), s.tree_view.clone())
+    let vis_set: Set<str> = Set.new()
+    for n in visible { vis_set.insert(n.clone()) }
+
+    // Toolbar
+    v.row("tree-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.text("tb-root", "Branch: ${if s.tree_view.branch_root.is_empty() { "None" } else { s.tree_view.branch_root.clone() }}", title_st)
+        v.button_styled("tb-all", if s.tree_view.show_all { "Nearby only" } else { "Show all (${s.tree.people.len()})" }, btn, .TreeToggleAll)
+        v.button_styled("tb-rst", "Reset branch", btn, .TreeResetBranch)
+        v.button_styled("tb-zi", "Zoom +", btn, .TreeZoom { factor: 1.2f32 })
+        v.button_styled("tb-zo", "Zoom −", btn, .TreeZoom { factor: 0.85f32 })
+        v.spacer("tb-sp", .Fill, .Hug)
+        v.button_styled("tb-ged", "Export GEDCOM", pbtn, .ExportGedcom)
+    }
+
+    // Group visible people by generation relative to branch_root
+    let gen_map: Map<str, i64> = Map.new()
+    let focus_n = s.tree_view.branch_root.clone()
+    if !focus_n.is_empty() && vis_set.contains(focus_n) {
+        gen_map.insert(focus_n.clone(), 0)
+        // Simple relaxation across visible edges
+        for _ in 0..8 {
+            for e in s.tree.parents {
+                if vis_set.contains(e.0) && vis_set.contains(e.1) {
+                    if gen_map.get_cloned(e.1) is .Some(gc) && !gen_map.contains(e.0) {
+                        gen_map.insert(e.0.clone(), gc - 1)
+                    } else if gen_map.get_cloned(e.0) is .Some(gp) && !gen_map.contains(e.1) {
+                        gen_map.insert(e.1.clone(), gp + 1)
+                    }
+                }
+            }
+            for e in s.tree.partners {
+                if vis_set.contains(e.0) && vis_set.contains(e.1) {
+                    if gen_map.get_cloned(e.0) is .Some(ga) && !gen_map.contains(e.1) {
+                        gen_map.insert(e.1.clone(), ga)
+                    } else if gen_map.get_cloned(e.1) is .Some(gb) && !gen_map.contains(e.0) {
+                        gen_map.insert(e.0.clone(), gb)
+                    }
+                }
+            }
+        }
+    }
+    for n in visible {
+        if !gen_map.contains(n) { gen_map.insert(n.clone(), 0) }
+    }
+
+    let rows_by_gen: Map<i64, Vec<str>> = Map.new()
+    let gens: Vec<i64> = []
+    for n in visible {
+        let g = gen_map.get_cloned(n) ?? 0
+        let lst = rows_by_gen.get_cloned(g) ?? []
+        if lst.is_empty() { gens.push(g) }
+        lst.push(n.clone())
+        rows_by_gen.insert(g, move lst)
+    }
+    gens.sort()
+
+    // Compute hidden parent/child counts per visible node for expansion buttons
+    let hidden_parents: Map<str, u64> = Map.new()
+    let hidden_children: Map<str, u64> = Map.new()
+    for e in s.tree.parents {
+        if vis_set.contains(e.1) && !vis_set.contains(e.0) {
+            hidden_parents.insert(e.1.clone(), (hidden_parents.get_cloned(e.1) ?? 0) + 1)
+        }
+        if vis_set.contains(e.0) && !vis_set.contains(e.1) {
+            hidden_children.insert(e.0.clone(), (hidden_children.get_cloned(e.0) ?? 0) + 1)
+        }
+    }
+
+    // Build connector canvas preview + generational card lanes + right editor sidebar
+    let line_col = p.field_line
+    let accent_col = p.accent
+    let edges_cnt = s.tree.parents.len()
+    let partner_cnt = s.tree.partners.len()
+    let gens_count = gens.len()
+    let canvas_st = v.style(ui.Style { bg: .Some(p.paper), border: .Some(p.line), border_w: 1.0, radius: 12.0 })
+
+    v.row("tree-main", ui.Box { w: .Fill, gap: 16.0, align: .Start }) { mut v =>
+        // Left: Tree canvas + interactive generation cards
+        v.col("tree-left", ui.Box { w: .Fill, gap: 12.0, style: card_st }) { mut v =>
+            // Structural lineage diagram header on native canvas
+            v.canvas_static_styled("tree-diagram", ui.Size { w: 680.0, h: 64.0 }, canvas_st) { mut ctx =>
+                let st_line = ui.canvas.StrokeStyle { width: 1.5f32, ink: line_col }
+                let st_node = ui.canvas.StrokeStyle { width: 6.0f32, ink: accent_col }
+                let n = std.num.max(1u64, gens_count)
+                let step = 620.0f32 / n.to_f32()
+                for gi in 0..n {
+                    let x = 30.0f32 + gi.to_f32() * step + step * 0.5f32
+                    if gi + 1 < n {
+                        let nx = 30.0f32 + (gi + 1).to_f32() * step + step * 0.5f32
+                        ctx.line(ui.canvas.Pt.new(x, 32.0f32), ui.canvas.Pt.new(nx, 32.0f32), st_line)
+                    }
+                    ctx.arc(ui.canvas.Pt.new(x, 32.0f32), 4.0f32, 0.0f32, 6.28318f32, st_node)
+                }
+            }
+            v.text("tree-stats", "${visible.len()} shown · $edges_cnt parent-child links · $partner_cnt partner links", muted_st)
+
+            if visible.is_empty() {
+                draw_empty_state(mut v, p, "tree-empty", "Family tree is empty", "Add a person from the sidebar on the right to start your tree.")
+            } else {
+                for gi in 0..gens.len() {
+                    let g = gens[gi]
+                    let members = rows_by_gen.get_cloned(g) ?? []
+                    v.col("tg-$g", ui.Box { w: .Fill, gap: 8.0, style: sub_st }) { mut v =>
+                        v.text("tgl-$g", ff.ml.generation_label(g), muted_st)
+                        v.grid("tgr-$g", ui.Box { w: .Fill, gap: 8.0 }, [
+                            ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+                        ]) { mut v =>
+                            let mlim = std.num.min(members.len(), 24u64)
+                            for mi in 0..mlim {
+                                let nm = members[mi].clone()
+                                let is_sel = s.tree_view.selected == nm
+                                let rep = s.person_rep_face.get_cloned(nm) ?? -1
+                                let hp = hidden_parents.get_cloned(nm) ?? 0
+                                let hc = hidden_children.get_cloned(nm) ?? 0
+                                let node_st = v.style(ui.Style {
+                                    bg: .Some(if is_sel { p.accent_soft } else { p.card }),
+                                    border: .Some(if is_sel { p.accent } else { p.line }),
+                                    border_w: if is_sel { 1.5f32 } else { 1.0f32 },
+                                    radius: 12.0,
+                                    pad: ui.Insets.all(10.0),
+                                })
+                                v.col("tn-$g-$mi", ui.Box { w: .Fill, gap: 6.0, style: node_st }) { mut v =>
+                                    v.on_click(.TreeSelect { name: nm.clone() })
+                                    v.row("tnr-$g-$mi", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                        draw_face_thumb(mut v, s, p, "tnt-$g-$mi", rep, 36.0, is_sel, nm.clone())
+                                        v.col("tni-$g-$mi", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                            v.text("tnn-$g-$mi", nm.clone(), body_st)
+                                            if s.tree.people.get_view(nm) is .Some(tp) {
+                                                if !tp.born.is_empty() || !tp.died.is_empty() {
+                                                    v.text("tny-$g-$mi", "${tp.born}–${tp.died}", muted_st)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if hp > 0 || hc > 0 {
+                                        v.row("tne-$g-$mi", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                            if hp > 0 {
+                                                v.button_styled("tnp-$g-$mi", "Parents +$hp", btn, .TreeExpandParents { name: nm.clone() })
+                                            }
+                                            if hc > 0 {
+                                                v.button_styled("tnc-$g-$mi", "Children +$hc", btn, .TreeExpandChildren { name: nm.clone() })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right: Selected person inspector & Not-in-tree tray
+        v.col("tree-side", ui.Box { w: .Fixed { pt: 320.0 }, gap: 14.0 }) { mut v =>
+            if !s.tree_view.selected.is_empty() && s.tree.people.contains(s.tree_view.selected) {
+                let sel = s.tree_view.selected.clone()
+                v.col("ts-edit", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+                    v.text("tse-n", sel.clone(), title_st)
+                    v.row("tse-top", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.button_styled("tse-foc", "Focus branch", btn, .TreeFocusBranch { name: sel.clone() })
+                        v.button_styled("tse-open", "Person page", btn, .Navigate { route: .PersonDetail { name: sel.clone() } })
+                    }
+                    v.text("tse-bl", "Born / Died / Sex / FamilySearch ID", muted_st)
+                    v.row("tse-bd", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.field("tse-b", "Born", s.tree_view.born_draft.clone(), ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: fld }) { move t => .TreeSetBorn { text: move t } }
+                        v.field("tse-d", "Died", s.tree_view.died_draft.clone(), ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: fld }) { move t => .TreeSetDied { text: move t } }
+                    }
+                    v.row("tse-sf", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.field("tse-s", "F/M", s.tree_view.sex_draft.clone(), ui.FieldSpec { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 34.0 }, style: fld }) { move t => .TreeSetSex { sex: move t } }
+                        v.field("tse-fs", "XXXX-XXX", s.tree_view.fsid_draft.clone(), ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: fld }) { move t => .TreeSetFsid { text: move t } }
+                    }
+                    v.row("tse-sv", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+                        v.button_styled("tse-save", "Save details", pbtn, .TreeSaveSelectedDetails)
+                        v.button_styled("tse-rm", "Remove", dbtn, .TreeRemovePerson { name: sel.clone() })
+                    }
+
+                    // Link relative
+                    v.text("tse-rl", "Link relative", muted_st)
+                    v.field("tse-rt", "Other person's name…", s.tree_view.rel_target_draft.clone(), ui.FieldSpec {
+                        w: .Fill, h: .Fixed { pt: 34.0 }, style: fld,
+                    }) { move t => .TreeSetRelTarget { text: move t } }
+                    let tgt = s.tree_view.rel_target_draft.trim()
+                    if !tgt.is_empty() && tgt != sel {
+                        v.row("tse-rbtns", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                            v.button_styled("tse-lp", "+ Parent", btn, .TreeLinkParent { parent: tgt.clone(), child: sel.clone() })
+                            v.button_styled("tse-lc", "+ Child", btn, .TreeLinkParent { parent: sel.clone(), child: tgt.clone() })
+                            v.button_styled("tse-lpt", "+ Partner", btn, .TreeLinkPartner { a: sel.clone(), b: tgt })
+                        }
+                    }
+                }
+            }
+
+            // Add person / Not in tree tray
+            v.col("ts-add", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+                v.text("tsa-h", "Add to family tree", title_st)
+                v.row("tsa-r", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    v.field("tsa-f", "Full name…", s.tree_view.new_person_draft.clone(), ui.FieldSpec {
+                        w: .Fill, h: .Fixed { pt: 34.0 }, style: fld,
+                    }) { move t => .TreeSetNewPersonDraft { text: move t } }
+                    v.button_styled("tsa-b", "Add", pbtn, .TreeAddPerson { name: s.tree_view.new_person_draft.clone() })
+                }
+                v.field("tsa-flt", "Filter unplaced people…", s.tree_view.tray_filter.clone(), ui.FieldSpec {
+                    w: .Fill, h: .Fixed { pt: 34.0 }, style: fld,
+                }) { move t => .TreeSetTrayFilter { text: move t } }
+
+                let tf = ff.core.fold_text(s.tree_view.tray_filter.trim())
+                let unplaced: Vec<str> = []
+                for n in s.person_rep_face.keys_view() {
+                    if !s.tree.people.contains(n) && !s.hidden.contains(n) {
+                        if tf.is_empty() || ff.core.fold_text(n).contains(tf) { unplaced.push(n.clone()) }
+                    }
+                }
+                unplaced.sort()
+                let ulim = std.num.min(unplaced.len(), 12u64)
+                for i in 0..ulim {
+                    let u = unplaced[i].clone()
+                    v.button_box("tsu-$i", "+ $u", .Fill, .Hug, btn, .TreeAddPerson { name: u })
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_imports(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let sub_st = style_subcard(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+
+    v.row("imp-top", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: card_st }) { mut v =>
+        v.col("imp-tl", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.text("imp-th", "Inbox", title_st)
+            v.text("imp-ts", "${s.inbox_count} photo(s) waiting in ${s.cfg.library}/Inbox", muted_st)
+        }
+        v.button_styled("imp-go", "Process new photos", pbtn, .ProcessInbox)
+    }
+
+    if s.home.imports.is_empty() {
+        draw_empty_state(mut v, p, "imp-empty", "No import batches yet", "Drop photos into your library's Inbox folder and click Process new photos.")
+    } else {
+        v.col("imp-list", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+            v.text("il-h", "Import batches (${s.home.imports.len()})", title_st)
+            for i in 0..s.home.imports.len() {
+                let b = s.home.imports[i].clone()
+                v.row("ib-$i", ui.Box { w: .Fill, style: sub_st, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.on_click(.Navigate { route: .ImportBatch { batch: b.batch.clone() } })
+                    v.text("ibn-$i", b.batch, body_st)
+                    v.text("ibc-$i", "${b.photos} photos · ${b.named}/${b.faces} named · ${b.unnamed} unnamed", muted_st)
+                }
+            }
+        }
+    }
+
+    if !s.removed_photos.is_empty() {
+        v.col("imp-rem", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+            v.text("ir-h", "Removed photos (${s.removed_photos.len()})", title_st)
+            for i in 0..s.removed_photos.len() {
+                let r = s.removed_photos[i].clone()
+                v.row("irr-$i", ui.Box { w: .Fill, style: sub_st, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("irrp-$i", r.path.clone(), body_st)
+                    v.button_styled("irrb-$i", "Restore", btn, .ImportsRestorePhoto { path: r.path })
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_import_batch(s: AppState, p: Palette, batch: str, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let btn = style_btn(mut v, p)
+
+    v.row("ibd-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.button_styled("ibd-back", "← All imports", btn, .Navigate { route: .Imports })
+        draw_filter_chip(mut v, p, "ibf-u", "Unnamed faces", s.import_batch_filter == "unnamed", .ImportsSetFilter { filter: "unnamed" })
+        draw_filter_chip(mut v, p, "ibf-a", "All photos", s.import_batch_filter == "all", .ImportsSetFilter { filter: "all" })
+    }
+
+    let bphotos: Vec<ff.core.PhotoRecord> = []
+    for ph in s.photos {
+        let pbatch = if ph.batch.is_empty() { "Library" } else { ph.batch.clone() }
+        if pbatch != batch { continue }
+        if s.import_batch_filter == "unnamed" {
+            let has_un = false
+            for f in s.faces {
+                if f.photo == ph.path && !s.labels.names.contains("${f.id}") { has_un = true; break }
+            }
+            if !has_un { continue }
+        }
+        bphotos.push(ph.clone())
+    }
+
+    if bphotos.is_empty() {
+        draw_empty_state(mut v, p, "ibd-empty", "No matching photos in $batch", "Switch to All photos to inspect already-named photos.")
+        return
+    }
+
+    v.grid("ibd-grid", ui.Box { w: .Fill, gap: 12.0 }, [
+        ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+    ]) { mut v =>
+        let lim = std.num.min(bphotos.len(), 36u64)
+        for i in 0..lim {
+            let ph = bphotos[i].clone()
+            v.col("ibp-$i", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                v.on_click(.OpenPhoto { path: ph.path.clone() })
+                draw_photo_thumb(mut v, s, p, "ibpt-$i", ph.path.clone(), 240.0, 156.0)
+                v.text("ibpn-$i", ff.core.path_basename(ph.path), body_st)
+                if !ph.date.is_empty() { v.text("ibpd-$i", ph.date, muted_st) }
+            }
+        }
+    }
+}
+
+pub fn draw_history(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let sub_st = style_subcard(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+
+    v.row("hist-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.button_styled("hist-undo", "Undo last", pbtn, .UndoLast)
+        v.button_styled("hist-redo", "Redo", btn, .RedoLast)
+        v.button_styled("hist-snap", "Take snapshot now", btn, .TakeSnapshotNow)
+        v.spacer("hist-sp", .Fill, .Hug)
+        v.text("hist-cnt", "${s.history.len()} history entries", muted_st)
+    }
+
+    if s.history.is_empty() {
+        draw_empty_state(mut v, p, "hist-empty", "No edits recorded yet", "Every name, caption, date, and tree change is recorded here for one-click undo.")
+        return
+    }
+
+    v.col("hist-list", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+        v.text("hl-t", "Recent changes", title_st)
+        let n = s.history.len()
+        let lim = std.num.min(n, 40u64)
+        for k in 0..lim {
+            let idx = n - 1 - k
+            let e = s.history[idx].clone()
+            v.row("he-$idx", ui.Box { w: .Fill, style: sub_st, justify: .SpaceBetween, align: .Center, gap: 12.0 }) { mut v =>
+                v.col("hel-$idx", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    let lbl = if e.note.is_empty() { "${e.action} (${e.kind})" } else { e.note.clone() }
+                    v.text("hen-$idx", "#${e.id} · $lbl", body_st)
+                    v.text("het-$idx", e.time.clone(), muted_st)
+                }
+                if e.undoable {
+                    v.button_styled("heu-$idx", "Undo", btn, .UndoEntry { id: e.id })
+                }
+            }
+        }
+    }
+}

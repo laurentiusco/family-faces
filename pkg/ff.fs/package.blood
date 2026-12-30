@@ -1,0 +1,8 @@
+Package {
+    name: "ff.fs"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "ff.core" }
+        Dep { name: "image", source: .Blood }
+    ]
+}

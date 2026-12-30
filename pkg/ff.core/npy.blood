@@ -1,0 +1,253 @@
+namespace ff.core
+
+// Pure-Blood NumPy `.npy` v1.0/v2.0 binary reader & writer.
+// 100% binary-compatible with Python `numpy.save` / `numpy.load` for:
+// - `<f4` (float32 embeddings: `(N, 512)`, `(N, 1024)`)
+// - `<i8` (int64 ID arrays: `(M,)`)
+// - `|u1` (uint8 image batches: `(M, 112, 112, 3)`)
+
+pub struct NpyHeader {
+    pub descr: str
+    pub fortran_order: bool
+    pub shape: Vec<u64>
+    pub data_offset: u64
+}
+
+pub struct Float32Matrix {
+    pub rows: u64
+    pub cols: u64
+    pub data: Vec<f32>
+}
+
+pub fn Float32Matrix.empty(cols: u64) -> Float32Matrix {
+    Float32Matrix { rows: 0, cols, data: [] }
+}
+
+pub fn Float32Matrix.row_view(m: Float32Matrix, row: u64) -> [f32] {
+    let start = row * m.cols
+    m.data.view_of()[start..(start + m.cols)]
+}
+
+pub fn Float32Matrix.push_row(mut m: Float32Matrix, row: [f32]) fails { Error } {
+    if row.len() != m.cols {
+        fail .Invalid { message: "row length ${row.len()} != cols ${m.cols}" }
+    }
+    for i in 0..row.len() {
+        m.data.push(row[i])
+    }
+    m.rows += 1
+}
+
+pub fn parse_npy_header(bytes: [u8]) -> NpyHeader fails { Error } {
+    if bytes.len() < 10 {
+        fail .Malformed { message: "npy file too short" }
+    }
+    if bytes[0] != 0x93u8 || bytes[1] != 'N' || bytes[2] != 'U' || bytes[3] != 'M' || bytes[4] != 'P' || bytes[5] != 'Y' {
+        fail .Malformed { message: "bad npy magic" }
+    }
+    let major = bytes[6]
+    let minor = bytes[7]
+    let (hdr_len, hdr_start): (u64, u64) = if major == 1u8 && minor == 0u8 {
+        let l = bytes[8].to_u64() | (bytes[9].to_u64() << 8)
+        (l, 10)
+    } else if (major == 2u8 || major == 3u8) && minor == 0u8 {
+        if bytes.len() < 12 { fail .Malformed { message: "npy v2 header truncated" } }
+        let l = bytes[8].to_u64()
+            | (bytes[9].to_u64() << 8)
+            | (bytes[10].to_u64() << 16)
+            | (bytes[11].to_u64() << 24)
+        (l, 12)
+    } else {
+        fail .Malformed { message: "unsupported npy version $major.$minor" }
+    }
+    let data_offset = hdr_start + hdr_len
+    if data_offset > bytes.len() {
+        fail .Malformed { message: "npy header exceeds file length" }
+    }
+    let hdr_str = std.text.from_utf8_slice(bytes[hdr_start..data_offset]) catch {
+        std.Malformed { .. } => fail .Malformed { message: "npy header not UTF-8" },
+    }
+    let descr = extract_py_str_field(hdr_str, "descr")?
+    let fortran_order = hdr_str.contains("'fortran_order': True") || hdr_str.contains("\"fortran_order\": True")
+    let shape = extract_py_shape(hdr_str)?
+    NpyHeader { descr, fortran_order, shape, data_offset }
+}
+
+priv fn extract_py_str_field(hdr: str, key: str) -> str fails { Error } {
+    let needle1 = "'$key'"
+    let needle2 = "\"$key\""
+    let pos = (try hdr.find(needle1)).ok() ?? ((try hdr.find(needle2)).ok() ?? (fail .Malformed { message: "missing npy key $key" }))
+    let after = pos + needle1.len()
+    let colon = hdr.find_from(":", after) catch { NotFound { .. } => fail .Malformed { message: "missing colon in npy header" } }
+    let i = colon + 1
+    while i < hdr.len() && is_ascii_ws(hdr.byte(i)) { i += 1 }
+    if i >= hdr.len() { fail .Malformed { message: "missing value for $key" } }
+    let q = hdr.byte(i)
+    if q != '\'' && q != '"' { fail .Malformed { message: "expected quote for $key" } }
+    let start = i + 1
+    let j = start
+    while j < hdr.len() && hdr.byte(j) != q { j += 1 }
+    if j >= hdr.len() { fail .Malformed { message: "unterminated string for $key" } }
+    hdr[start..j].clone()
+}
+
+priv fn extract_py_shape(hdr: str) -> Vec<u64> fails { Error } {
+    let pos = (try hdr.find("'shape'")).ok() ?? ((try hdr.find("\"shape\"")).ok() ?? (fail .Malformed { message: "missing npy shape" }))
+    let lp = hdr.find_from("(", pos) catch { NotFound { .. } => fail .Malformed { message: "missing '(' in npy shape" } }
+    let rp = hdr.find_from(")", lp) catch { NotFound { .. } => fail .Malformed { message: "missing ')' in npy shape" } }
+    let inner = hdr[(lp + 1)..rp].clone()
+    let dims: Vec<u64> = []
+    for part in inner.split(",") {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        let d = std.num.parse_u64(t) catch {
+            _ => fail .Malformed { message: "bad npy dim: $t" },
+        }
+        dims.push(d)
+    }
+    dims
+}
+
+priv fn build_npy_header(descr: str, shape: [u64]) -> Vec<u8> {
+    let shape_buf = std.bytes.Bytes.new()
+    shape_buf.push_byte('(')
+    for i in 0..shape.len() {
+        if i > 0 { shape_buf.push_str(", ") }
+        shape_buf.push_u64(shape[i])
+    }
+    if shape.len() == 1 { shape_buf.push_byte(',') }
+    shape_buf.push_byte(')')
+    let shape_s = shape_buf.to_str() ?? "()"
+
+    let dict = std.bytes.Bytes.new()
+    dict.push_str("{'descr': '")
+    dict.push_str(descr)
+    dict.push_str("', 'fortran_order': False, 'shape': ")
+    dict.push_str(shape_s)
+    dict.push_str(", }")
+
+    // Pad total header (10 + dict + spaces + '\n') to 64-byte alignment for v1.0
+    let preamble: u64 = 10
+    let raw_len = preamble + dict.len() + 1
+    let rem = raw_len % 64
+    let pad: u64 = if rem == 0 { 0 } else { 64 - rem }
+    for _ in 0..pad { dict.push_byte(' ') }
+    dict.push_byte('\n')
+
+    let hdr_len = dict.len()
+    let out = std.bytes.Bytes.with_capacity(10 + hdr_len)
+    out.push_byte(0x93u8)
+    out.push_str("NUMPY")
+    if hdr_len <= 65535 {
+        out.push_byte(1u8)
+        out.push_byte(0u8)
+        out.push_u16_le(hdr_len.to_u16())
+    } else {
+        out.push_byte(2u8)
+        out.push_byte(0u8)
+        out.push_u32_le(hdr_len.to_u32())
+    }
+    out.push_bytes(dict.view_of())
+    out.into_vec()
+}
+
+pub fn decode_npy_f32_2d(bytes: [u8]) -> Float32Matrix fails { Error } {
+    let hdr = parse_npy_header(bytes)?
+    if hdr.fortran_order { fail .Malformed { message: "Fortran-order npy not supported" } }
+    if hdr.descr != "<f4" && hdr.descr != "=f4" && hdr.descr != "f4" {
+        fail .Malformed { message: "expected <f4 npy, got ${hdr.descr}" }
+    }
+    if hdr.shape.len() != 2 {
+        fail .Malformed { message: "expected 2D npy array, got ${hdr.shape.len()}D" }
+    }
+    let rows = hdr.shape[0]
+    let cols = hdr.shape[1]
+    let count = rows * cols
+    let expected_bytes = count * 4
+    let payload = bytes[hdr.data_offset..]
+    if payload.len() < expected_bytes {
+        fail .Malformed { message: "truncated npy f32 payload" }
+    }
+    let data = Vec.with_capacity<f32>(count)
+    let r = std.bytes.Reader.new(payload)
+    for _ in 0..count {
+        let bits = r.u32_le() ?? 0u32
+        data.push(std.f32.from_bits(bits))
+    }
+    Float32Matrix { rows, cols, data }
+}
+
+pub fn encode_npy_f32_2d(m: Float32Matrix) -> Vec<u8> {
+    let dims: [u64; 2] = [m.rows, m.cols]
+    let hdr = build_npy_header("<f4", dims)
+    let out = std.bytes.Bytes.with_capacity(hdr.len() + m.data.len() * 4)
+    out.push_bytes(hdr)
+    for i in 0..m.data.len() {
+        out.push_u32_le(std.f32.to_bits(m.data[i]))
+    }
+    out.into_vec()
+}
+
+pub fn decode_npy_i64_1d(bytes: [u8]) -> Vec<i64> fails { Error } {
+    let hdr = parse_npy_header(bytes)?
+    if hdr.fortran_order { fail .Malformed { message: "Fortran-order npy not supported" } }
+    if hdr.descr != "<i8" && hdr.descr != "=i8" && hdr.descr != "i8" {
+        fail .Malformed { message: "expected <i8 npy, got ${hdr.descr}" }
+    }
+    if hdr.shape.len() != 1 { fail .Malformed { message: "expected 1D i64 npy" } }
+    let count = hdr.shape[0]
+    let payload = bytes[hdr.data_offset..]
+    if payload.len() < count * 8 { fail .Malformed { message: "truncated npy i64 payload" } }
+    let out = Vec.with_capacity<i64>(count)
+    let r = std.bytes.Reader.new(payload)
+    for _ in 0..count {
+        let bits = r.u64_le() ?? 0u64
+        out.push(bits.to_i64())
+    }
+    out
+}
+
+pub fn encode_npy_i64_1d(xs: [i64]) -> Vec<u8> {
+    let dims: [u64; 1] = [xs.len()]
+    let hdr = build_npy_header("<i8", dims)
+    let out = std.bytes.Bytes.with_capacity(hdr.len() + xs.len() * 8)
+    out.push_bytes(hdr)
+    for i in 0..xs.len() {
+        out.push_u64_le(xs[i].to_u64())
+    }
+    out.into_vec()
+}
+
+pub fn encode_npy_u8_nd(data: [u8], shape: [u64]) -> Vec<u8> {
+    let hdr = build_npy_header("|u1", shape)
+    let out = std.bytes.Bytes.with_capacity(hdr.len() + data.len())
+    out.push_bytes(hdr)
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+pub fn decode_npy_u8_nd(bytes: [u8]) -> (Vec<u64>, Vec<u8>) fails { Error } {
+    let hdr = parse_npy_header(bytes)?
+    if hdr.descr != "|u1" && hdr.descr != "u1" {
+        fail .Malformed { message: "expected |u1 npy, got ${hdr.descr}" }
+    }
+    let total: u64 = 1
+    for d in hdr.shape { total *= d }
+    let payload = bytes[hdr.data_offset..]
+    if payload.len() < total { fail .Malformed { message: "truncated npy u8 payload" } }
+    (hdr.shape, payload[0..total].to_vec())
+}
+
+pub fn load_embeddings(path: str) -> Float32Matrix needs { std.sys.Fs } fails { Error } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+    if !exists {
+        return Float32Matrix.empty(512)
+    }
+    let bytes = std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    decode_npy_f32_2d(bytes)?
+}
+
+pub fn save_embeddings(path: str, m: Float32Matrix) needs { std.sys.Fs } fails { Error } {
+    let bytes = encode_npy_f32_2d(m)
+    std.sys.Fs.write_atomic(path, bytes) catch { e => fail io_err(e) }
+}

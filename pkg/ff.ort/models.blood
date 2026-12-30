@@ -1,0 +1,309 @@
+namespace ff.ort
+
+// Exact ONNX model pre/post-processing for:
+// - SCRFD-10GF (`det_10g.onnx`) face detection + 5-pt landmarks + NMS
+// - ArcFace (`w600k_r50.onnx`) 512-d L2-normalized embedding
+// - AdaFace ONNX (`adaface_ir101_webface12m.onnx`) 512-d L2-normalized embedding
+// - GenderAge (`genderage.onnx`) sex & age
+// - 2D 106 Landmarks (`2d106det.onnx`) for morphing
+// - MiVOLO v2 (`mivolo_v2.onnx`) dual face+body age regressor
+
+pub struct DetectedFace {
+    pub bbox: [f64; 4]
+    pub score: f64
+    pub kps: [[f64; 2]; 5]
+}
+
+/// Pack an RGBA8 image into an NCHW RGB float32 tensor with `(x - mean) / std`.
+pub fn rgba_to_nchw_rgb(img: image.Image, mean: [f64; 3], std_v: [f64; 3]) -> Vec<f32> {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let plane = w * h
+    let out = Vec.filled<f32>(3 * plane, 0.0f32)
+    let inv0 = 1.0 / std_v[0]
+    let inv1 = 1.0 / std_v[1]
+    let inv2 = 1.0 / std_v[2]
+    for i in 0..plane {
+        let off = i * 4
+        out[i] = ((img.pixels[off].to_f64() - mean[0]) * inv0).to_f32()
+        out[plane + i] = ((img.pixels[off + 1].to_f64() - mean[1]) * inv1).to_f32()
+        out[2 * plane + i] = ((img.pixels[off + 2].to_f64() - mean[2]) * inv2).to_f32()
+    }
+    out
+}
+
+/// Top-left anchored zero-padded letterbox resize matching InsightFace `SCRFD.detect`.
+pub fn letterbox_top_left(img: image.Image, input_w: u32, input_h: u32) -> (image.Image, f64) fails { ff.core.Error } {
+    let iw = img.w.to_f64()
+    let ih = img.h.to_f64()
+    let im_ratio = ih / iw
+    let model_ratio = input_h.to_f64() / input_w.to_f64()
+    let (new_w, new_h): (u32, u32) = if im_ratio > model_ratio {
+        let nh = input_h
+        let nw = std.num.max(1, (nh.to_f64() / im_ratio).to_i64()).to_u32()
+        (nw, nh)
+    } else {
+        let nw = input_w
+        let nh = std.num.max(1, (nw.to_f64() * im_ratio).to_i64()).to_u32()
+        (nw, nh)
+    }
+    let det_scale = new_h.to_f64() / ih
+    let resized = image.resample(img, new_w, new_h, .Bilinear) catch { e => fail ff.core.img_err(e) }
+
+    let cw = input_w.to_u64()
+    let ch = input_h.to_u64()
+    let canvas = Vec.filled<u8>(cw * ch * 4, 0u8)
+    let rw = new_w.to_u64()
+    let rh = new_h.to_u64()
+    for y in 0..rh {
+        for x in 0..rw {
+            let si = (y * rw + x) * 4
+            let di = (y * cw + x) * 4
+            canvas[di] = resized.pixels[si]
+            canvas[di + 1] = resized.pixels[si + 1]
+            canvas[di + 2] = resized.pixels[si + 2]
+            canvas[di + 3] = 255u8
+        }
+    }
+    (image.Image { w: input_w, h: input_h, pixels: move canvas }, det_scale)
+}
+
+/// Greedy inclusive `+1` pixel area NMS matching `insightface.model_zoo.scrfd.SCRFD.nms`.
+pub fn scrfd_nms(mut cands: Vec<DetectedFace>, nms_thresh: f64) -> Vec<DetectedFace> {
+    cands.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    }
+    let n = cands.len()
+    let suppressed = Vec.filled<bool>(n, false)
+    let out: Vec<DetectedFace> = []
+    for i in 0..n {
+        if suppressed[i] { continue }
+        let a = cands[i]
+        out.push(a.clone())
+        let area_a = (a.bbox[2] - a.bbox[0] + 1.0) * (a.bbox[3] - a.bbox[1] + 1.0)
+        for j in (i + 1)..n {
+            if suppressed[j] { continue }
+            let b = cands[j]
+            let xx1 = std.num.max(a.bbox[0], b.bbox[0])
+            let yy1 = std.num.max(a.bbox[1], b.bbox[1])
+            let xx2 = std.num.min(a.bbox[2], b.bbox[2])
+            let yy2 = std.num.min(a.bbox[3], b.bbox[3])
+            let w = std.num.max(0.0, xx2 - xx1 + 1.0)
+            let h = std.num.max(0.0, yy2 - yy1 + 1.0)
+            let inter = w * h
+            let area_b = (b.bbox[2] - b.bbox[0] + 1.0) * (b.bbox[3] - b.bbox[1] + 1.0)
+            let denom = area_a + area_b - inter
+            let iou = if denom > 0.0 { inter / denom } else { 0.0 }
+            if iou > nms_thresh { suppressed[j] = true }
+        }
+    }
+    out
+}
+
+/// Decode 9 SCRFD FPN output tensors (`strides = [8, 16, 32]`, `num_anchors = 2`) + NMS.
+pub fn decode_scrfd_outputs(
+    outputs: OrtOutputs,
+    input_w: u32,
+    input_h: u32,
+    det_scale: f64,
+    det_thresh: f64,
+    nms_thresh: f64,
+) -> Vec<DetectedFace> {
+    if outputs.tensors.len() < 9 || det_scale <= 0.0 { return [] }
+    let strides: [u64; 3] = [8, 16, 32]
+    let inv_scale = 1.0 / det_scale
+    let cands: Vec<DetectedFace> = []
+
+    for s_idx in 0..3 {
+        let stride = strides[s_idx]
+        let sf = stride.to_f64()
+        let fh = input_h.to_u64() / stride
+        let fw = input_w.to_u64() / stride
+        let scores = outputs.tensors[s_idx]
+        let bboxes = outputs.tensors[s_idx + 3]
+        let kpss = outputs.tensors[s_idx + 6]
+        let n_anchors = fh * fw * 2
+        if scores.len() < n_anchors || bboxes.len() < n_anchors * 4 || kpss.len() < n_anchors * 10 {
+            continue
+        }
+        for row in 0..fh {
+            let cy = (row * stride).to_f64()
+            for col in 0..fw {
+                let cx = (col * stride).to_f64()
+                for a in 0..2 {
+                    let idx = (row * fw + col) * 2 + a
+                    let sc = scores[idx].to_f64()
+                    if sc < det_thresh { continue }
+                    let bi = idx * 4
+                    let x1 = (cx - bboxes[bi].to_f64() * sf) * inv_scale
+                    let y1 = (cy - bboxes[bi + 1].to_f64() * sf) * inv_scale
+                    let x2 = (cx + bboxes[bi + 2].to_f64() * sf) * inv_scale
+                    let y2 = (cy + bboxes[bi + 3].to_f64() * sf) * inv_scale
+                    let ki = idx * 10
+                    let kps: [[f64; 2]; 5] = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+                    for p in 0..5 {
+                        kps[p] = [
+                            (cx + kpss[ki + p * 2].to_f64() * sf) * inv_scale,
+                            (cy + kpss[ki + p * 2 + 1].to_f64() * sf) * inv_scale,
+                        ]
+                    }
+                    cands.push(DetectedFace { bbox: [x1, y1, x2, y2], score: sc, kps })
+                }
+            }
+        }
+    }
+    scrfd_nms(mut cands, nms_thresh)
+}
+
+/// Run SCRFD face detection (`det_10g.onnx`) on an RGBA8 image.
+pub fn detect_faces_scrfd(
+    det_session: u64,
+    img: image.Image,
+    input_size: u32,
+    det_thresh: f64,
+) -> Vec<DetectedFace> needs { OrtEngine } fails { ff.core.Error } {
+    let (canvas, scale) = letterbox_top_left(img, input_size, input_size)?
+    let tensor = rgba_to_nchw_rgb(canvas, [127.5, 127.5, 127.5], [128.0, 128.0, 128.0])
+    let dims: [i64; 4] = [1, 3, input_size.to_i64(), input_size.to_i64()]
+    let outs = OrtEngine.run_1in(det_session, tensor.view_of(), dims)?
+    decode_scrfd_outputs(outs, input_size, input_size, scale, det_thresh, 0.4)
+}
+
+/// Run ArcFace (`w600k_r50.onnx`) or AdaFace ONNX (`adaface_ir101_webface12m.onnx`) on a `112x112` aligned face crop.
+pub fn compute_face_embedding_112(rec_session: u64, aligned112: image.Image) -> Vec<f32> needs { OrtEngine } fails { ff.core.Error } {
+    let tensor = rgba_to_nchw_rgb(aligned112, [127.5, 127.5, 127.5], [127.5, 127.5, 127.5])
+    let dims: [i64; 4] = [1, 3, 112, 112]
+    let outs = OrtEngine.run_1in(rec_session, tensor.view_of(), dims)?
+    if outs.tensors.is_empty() || outs.tensors[0].is_empty() {
+        fail .Invalid { message: "Recognition model returned empty embedding." }
+    }
+    ff.ml.l2_normalize_f32(outs.tensors[0].view_of())
+}
+
+/// Bbox-centered scale+translate crop matching `insightface.utils.face_align.transform`.
+pub fn crop_bbox_square(src: image.Image, bbox: [f64; 4], out_size: u32) -> (image.Image, ff.ml.Affine2x3) {
+    let cx = (bbox[0] + bbox[2]) * 0.5
+    let cy = (bbox[1] + bbox[3]) * 0.5
+    let side = std.num.max(bbox[2] - bbox[0], bbox[3] - bbox[1]) * 1.5
+    let s = if side > 1e-6 { out_size.to_f64() / side } else { 1.0 }
+    let half = out_size.to_f64() * 0.5
+    let m = ff.ml.Affine2x3 {
+        m00: s, m01: 0.0, m02: half - s * cx,
+        m10: 0.0, m11: s, m12: half - s * cy,
+    }
+    (ff.ml.warp_affine_rgba(src, m, out_size, out_size, false), m)
+}
+
+/// Run `genderage.onnx` on a face bbox -> `(sex: "M"|"F", age: f64)`.
+pub fn estimate_genderage(ga_session: u64, img: image.Image, bbox: [f64; 4]) -> (str, f64) needs { OrtEngine } fails { ff.core.Error } {
+    let (crop, _) = crop_bbox_square(img, bbox, 96u32)
+    let tensor = rgba_to_nchw_rgb(crop, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+    let dims: [i64; 4] = [1, 3, 96, 96]
+    let outs = OrtEngine.run_1in(ga_session, tensor.view_of(), dims)?
+    if outs.tensors.is_empty() || outs.tensors[0].len() < 3 {
+        fail .Invalid { message: "genderage model returned invalid output" }
+    }
+    let p = outs.tensors[0]
+    let sex = if p[1] >= p[0] { "M" } else { "F" }
+    let age = std.f64.round(p[2].to_f64() * 100.0)
+    (sex, age)
+}
+
+/// Run `2d106det.onnx` on a `512x640` portrait (default `FACE_BOX = [136, 195, 376, 455]`) -> 106 landmarks.
+pub fn detect_landmarks_106(lmk_session: u64, portrait512: image.Image) -> Vec<[f64; 2]> needs { OrtEngine } fails { ff.core.Error } {
+    let face_box: [f64; 4] = [136.0, 195.0, 376.0, 455.0]
+    let (crop, m) = crop_bbox_square(portrait512, face_box, 192u32)
+    let tensor = rgba_to_nchw_rgb(crop, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+    let dims: [i64; 4] = [1, 3, 192, 192]
+    let outs = OrtEngine.run_1in(lmk_session, tensor.view_of(), dims)?
+    if outs.tensors.is_empty() || outs.tensors[0].len() < 212 {
+        fail .Invalid { message: "2d106det returned invalid landmarks" }
+    }
+    let inv = m.invert() ?? ff.ml.Affine2x3 { m00: 1.0, m01: 0.0, m02: 0.0, m10: 0.0, m11: 1.0, m12: 0.0 }
+    let raw = outs.tensors[0]
+    let pts: Vec<[f64; 2]> = []
+    for i in 0..106 {
+        let lx = (raw[i * 2].to_f64() + 1.0) * 96.0
+        let ly = (raw[i * 2 + 1].to_f64() + 1.0) * 96.0
+        let (ox, oy) = inv.apply(lx, ly)
+        pts.push([ox, oy])
+    }
+    pts
+}
+
+priv fn crop_rgba_clamped(img: image.Image, x1: f64, y1: f64, x2: f64, y2: f64) -> Option<image.Image> {
+    let w = img.w.to_i64()
+    let h = img.h.to_i64()
+    let ix1 = std.num.clamp(std.f64.round(x1).to_i64(), 0, w)
+    let iy1 = std.num.clamp(std.f64.round(y1).to_i64(), 0, h)
+    let ix2 = std.num.clamp(std.f64.round(x2).to_i64(), 0, w)
+    let iy2 = std.num.clamp(std.f64.round(y2).to_i64(), 0, h)
+    if ix2 <= ix1 || iy2 <= iy1 { return .None }
+    let cw = (ix2 - ix1).to_u64()
+    let ch = (iy2 - iy1).to_u64()
+    let wu = w.to_u64()
+    let out = Vec.with_capacity<u8>(cw * ch * 4)
+    for ry in 0..ch {
+        let sy = iy1.to_u64() + ry
+        for rx in 0..cw {
+            let sx = ix1.to_u64() + rx
+            let off = (sy * wu + sx) * 4
+            out.push(img.pixels[off])
+            out.push(img.pixels[off + 1])
+            out.push(img.pixels[off + 2])
+            out.push(img.pixels[off + 3])
+        }
+    }
+    .Some(image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move out })
+}
+
+/// Run MiVOLO v2 ONNX (`mivolo_v2.onnx`) with +10% face crop & heuristic body crop -> age in `[0, 110]`.
+pub fn estimate_age_mivolo(mivolo_session: u64, full_img: image.Image, bbox: [f64; 4]) -> Option<f64> needs { OrtEngine } fails { ff.core.Error } {
+    let fw = bbox[2] - bbox[0]
+    let fh = bbox[3] - bbox[1]
+    let cx = (bbox[0] + bbox[2]) * 0.5
+    let .Some(face_crop) = crop_rgba_clamped(full_img.clone(), bbox[0] - 0.1 * fw, bbox[1] - 0.1 * fh, bbox[2] + 0.1 * fw, bbox[3] + 0.1 * fh) else {
+        return .None
+    }
+    let body_opt = crop_rgba_clamped(full_img, cx - 1.75 * fw, bbox[1] - 0.5 * fh, cx + 1.75 * fw, bbox[1] + 7.0 * fh)
+
+    let (face_lb, _) = letterbox_top_left(face_crop, 384u32, 384u32)?
+    let mean: [f64; 3] = [0.485 * 255.0, 0.456 * 255.0, 0.406 * 255.0]
+    let std_v: [f64; 3] = [0.229 * 255.0, 0.224 * 255.0, 0.225 * 255.0]
+    let f_ten = rgba_to_nchw_rgb(face_lb, mean, std_v)
+    let b_ten = match body_opt {
+        .Some(bc) => {
+            let (blb, _) = letterbox_top_left(bc, 384u32, 384u32)?
+            rgba_to_nchw_rgb(blb, mean, std_v)
+        },
+        .None => Vec.filled<f32>(3 * 384 * 384, 0.0f32),
+    }
+
+    let dims: [i64; 4] = [1, 3, 384, 384]
+    let outs = OrtEngine.run_2in(mivolo_session, f_ten.view_of(), dims, b_ten.view_of(), dims)?
+    if outs.tensors.is_empty() || outs.tensors[0].is_empty() { return .None }
+    let raw = outs.tensors[0][0].to_f64()
+    let age = std.num.clamp(raw * 122.0 + 61.0, 0.0, 110.0)
+    .Some(ff.core.round_dec(age, 1))
+}
+
+/// Score uprightness of detected faces (parity with `orient.py:upright_score`).
+pub fn upright_score(faces: [DetectedFace]) -> f64 {
+    let total = 0.0
+    for f in faces {
+        if f.score < 0.6 { continue }
+        let lx = f.kps[0][0]; let ly = f.kps[0][1]
+        let rx = f.kps[1][0]; let ry = f.kps[1][1]
+        let mlx = f.kps[3][0]; let mly = f.kps[3][1]
+        let mrx = f.kps[4][0]; let mry = f.kps[4][1]
+        let eye_x = (lx + rx) * 0.5
+        let eye_y = (ly + ry) * 0.5
+        let mouth_x = (mlx + mrx) * 0.5
+        let mouth_y = (mly + mry) * 0.5
+        let down = mouth_y - eye_y
+        if down > 0.0 && std.f64.abs(mouth_x - eye_x) < down && lx < rx {
+            total += f.score
+        }
+    }
+    ff.core.round_dec(total, 3)
+}

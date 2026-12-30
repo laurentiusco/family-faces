@@ -1,0 +1,11 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "pkg/ff.core"
+        "pkg/ff.fs"
+        "pkg/ff.ml"
+        "pkg/ff.ort"
+        "pkg/ff.ui"
+        "app"
+    ]
+}

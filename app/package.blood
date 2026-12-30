@@ -1,0 +1,14 @@
+Package {
+    name: "ff.app"
+    version: "0.1.0"
+    entry: "ff.app.main"
+    deps: [
+        Dep { name: "ff.core" }
+        Dep { name: "ff.fs" }
+        Dep { name: "ff.ml" }
+        Dep { name: "ff.ort", allow_ffi: true }
+        Dep { name: "ff.ui", allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

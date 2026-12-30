@@ -1,0 +1,757 @@
+namespace ff.ui
+
+// Desktop application shell, shared visual primitives, navigation sidebar, section tabs,
+// Photo Viewer modal, Command Palette (Cmd+K), Floating Selection Bar, Shortcuts sheet, and Toast.
+
+pub fn initials_of(name: str) -> str {
+    let words = name.trim().split(" ")
+    let out = ""
+    let count: u64 = 0
+    for w in words {
+        let tw = w.trim()
+        if tw.is_empty() { continue }
+        let dec = std.text.decode_char(tw, 0)
+        if dec.len > 0 {
+            let ch = tw[0..dec.len].clone()
+            out.push(ff.core.ascii_upper(ch))
+            count += 1
+            if count >= 2 { break }
+        }
+    }
+    if out.is_empty() { "?" } else { out }
+}
+
+pub fn format_pct(score: f64) -> str {
+    let pct = std.num.clamp((score * 100.0 + 0.5).to_i64(), 0, 100)
+    "$pct%"
+}
+
+pub fn draw_face_thumb(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    p: Palette,
+    key: str,
+    face_id: i64,
+    size_pt: f32,
+    selected: bool,
+    caption: str,
+) {
+    let border_col = if selected { p.accent } else { p.photo_outline }
+    let border_w = if selected { 2.5f32 } else { 1.0f32 }
+    let frame_st = v.style(ui.Style {
+        bg: .Some(p.chip),
+        border: .Some(border_col),
+        border_w,
+        radius: 10.0,
+        clip_children: true,
+    })
+    let meta_st = style_text(mut v, p.muted, font_meta())
+    v.col(key.clone(), ui.Box {
+        w: .Fixed { pt: size_pt },
+        h: .Fixed { pt: size_pt },
+        style: frame_st,
+        align: .Center,
+        justify: .Center,
+    }) { mut v =>
+        if s.textures.get_cloned("thumb:$face_id") is .Some(img_id) {
+            v.image_styled("$key-img", ui.Size { w: size_pt, h: size_pt }, img_id, frame_st)
+        } else {
+            let lbl = if caption.is_empty() { "#$face_id" } else { initials_of(caption) }
+            v.text("$key-ph", lbl, meta_st)
+        }
+    }
+}
+
+pub fn draw_photo_thumb(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    p: Palette,
+    key: str,
+    photo_path: str,
+    w_pt: f32,
+    h_pt: f32,
+) {
+    let frame_st = v.style(ui.Style {
+        bg: .Some(p.chip),
+        border: .Some(p.photo_outline),
+        border_w: 1.0,
+        radius: 10.0,
+        clip_children: true,
+    })
+    let meta_st = style_text(mut v, p.muted, font_meta())
+    v.col(key.clone(), ui.Box {
+        w: .Fixed { pt: w_pt },
+        h: .Fixed { pt: h_pt },
+        style: frame_st,
+        align: .Center,
+        justify: .Center,
+    }) { mut v =>
+        if s.textures.get_cloned("photo:$photo_path") is .Some(img_id) {
+            v.image_styled("$key-img", ui.Size { w: w_pt, h: h_pt }, img_id, frame_st)
+        } else {
+            let base = ff.core.path_basename(photo_path)
+            v.text("$key-ph", base, meta_st)
+        }
+    }
+}
+
+pub fn draw_badge(mut v: ui.View<Msg>, p: Palette, key: str, label: str, accent: bool) {
+    let st = if accent {
+        v.style(ui.Style {
+            bg: .Some(p.accent_soft),
+            color: .Some(p.accent),
+            font: font_meta(),
+            corners: .Capsule,
+            pad: ui.Insets.xy(8.0, 3.0),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.chip),
+            color: .Some(p.muted),
+            font: font_meta(),
+            corners: .Capsule,
+            pad: ui.Insets.xy(8.0, 3.0),
+        })
+    }
+    v.text(key, label, st)
+}
+
+pub fn draw_empty_state(mut v: ui.View<Msg>, p: Palette, key: str, title: str, subtitle: str) {
+    let card_st = style_card(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let muted_st = style_text(mut v, p.muted, font_body())
+    v.col(key, ui.Box {
+        w: .Fill,
+        gap: 6.0,
+        style: card_st,
+        align: .Center,
+        pad: ui.Insets.xy(24.0, 36.0),
+    }) { mut v =>
+        v.text("empty-title", title, title_st)
+        v.text("empty-sub", subtitle, muted_st)
+    }
+}
+
+/// Top-level native UI entry point drawn every frame by `ui.app.Runner` or headless tests.
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let p = palette_for(s.dark_mode)
+    let root_st = v.style(ui.Style { bg: .Some(p.paper) })
+
+    // Global keyboard shortcuts (Cmd+K, Cmd+Z, Shift+Cmd+Z, ?, Esc)
+    v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .OpenPalette)
+    v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true }, .UndoLast)
+    v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, .RedoLast)
+    v.key(.Char { ch: 63u32 }, ui.Mods {}, .ToggleShortcuts)
+    if s.palette_open {
+        v.key(.Escape, ui.Mods {}, .ClosePalette)
+    } else if s.shortcuts_open {
+        v.key(.Escape, ui.Mods {}, .ToggleShortcuts)
+    } else if s.viewer.open {
+        v.key(.Escape, ui.Mods {}, .ClosePhoto)
+        v.key(.Left, ui.Mods {}, .ViewerStep { delta: -1 })
+        v.key(.Right, ui.Mods {}, .ViewerStep { delta: 1 })
+    } else if !s.selected_faces.is_empty() {
+        v.key(.Escape, ui.Mods {}, .ClearSelection)
+    }
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Main 2-column desktop frame
+        v.row("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_sidebar(s, p, mut v)
+            draw_main_pane(s, p, mut v)
+        }
+
+        // Floating Bulk Selection Bar
+        if !s.selected_faces.is_empty() {
+            draw_selection_bar(s, p, mut v)
+        }
+
+        // Photo Viewer Modal
+        if s.viewer.open {
+            draw_photo_viewer(s, p, mut v)
+        }
+
+        // Command Palette Modal (Cmd+K)
+        if s.palette_open {
+            draw_command_palette(s, p, mut v)
+        }
+
+        // Keyboard Shortcuts Sheet (?)
+        if s.shortcuts_open {
+            draw_shortcuts_modal(s, p, mut v)
+        }
+
+        // Floating Toast
+        if !s.toast_msg.is_empty() {
+            draw_toast(s, p, mut v)
+        }
+    }
+}
+
+priv fn draw_sidebar(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let side_st = v.style(ui.Style {
+        bg: .Some(p.paper),
+        border: .Some(p.line),
+        border_w: 1.0,
+        pad: ui.Insets.xy(14.0, 16.0),
+    })
+    let title_st = style_text(mut v, p.ink, font_title())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let label_st = style_text(mut v, p.muted, font_nav_label())
+    let dot_ink = v.style(ui.Style { bg: .Some(p.ink), corners: .Circle })
+    let dot_stamp = v.style(ui.Style { bg: .Some(p.stamp), corners: .Circle })
+    let search_btn_st = v.style(ui.Style {
+        bg: .Some(p.card),
+        hover_bg: .Some(p.chip),
+        border: .Some(p.line),
+        hover_border: .Some(p.accent),
+        border_w: 1.0,
+        color: .Some(p.muted),
+        font: font_body(),
+        radius: 10.0,
+        pad: ui.Insets.xy(11.0, 8.0),
+    })
+
+    let active_sec = route_section(s.route.clone())
+    let review_count = s.suggest_view.singles.len() + s.clusters.clusters.len()
+
+    v.col("sidebar", ui.Box {
+        w: .Fixed { pt: 236.0 },
+        h: .Fill,
+        gap: 14.0,
+        style: side_st,
+    }) { mut v =>
+        // Brand block with 2x2 dot mark (dot #2 in warm stamp orange per DESIGN.md)
+        v.row("brand", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+            v.col("mark", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, gap: 3.0 }) { mut v =>
+                v.row("m-r1", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                    v.rect("d1", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: dot_ink })
+                    v.rect("d2", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: dot_stamp })
+                }
+                v.row("m-r2", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                    v.rect("d3", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: dot_ink })
+                    v.rect("d4", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: dot_ink })
+                }
+            }
+            v.col("brand-txt", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                v.text("brand-name", "Family Faces", title_st)
+                let album = if s.cfg.album_name.is_empty() { "Library" } else { s.cfg.album_name.clone() }
+                v.text("brand-sub", album, muted_st)
+            }
+        }
+
+        // Command palette trigger
+        v.button_box("cmd-k", "Search…   ⌘K", .Fill, .Hug, search_btn_st, .OpenPalette)
+
+        // Primary 5 sections
+        v.text("nav-hdr", "SECTIONS", label_st)
+        v.col("nav-list", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            draw_nav_row(mut v, p, "nav-people", "People", "${s.home.visible_people}", active_sec == .People, .OpenSection { section: .People })
+            draw_nav_row(mut v, p, "nav-review", "Review", "$review_count", active_sec == .Review, .OpenSection { section: .Review })
+            draw_nav_row(mut v, p, "nav-photos", "Photos", "${s.home.total_photos}", active_sec == .Photos, .OpenSection { section: .Photos })
+            draw_nav_row(mut v, p, "nav-family", "Family", "${s.home.tree_people}", active_sec == .Family, .OpenSection { section: .Family })
+            let lib_badge = if s.inbox_count > 0 { "+${s.inbox_count}" } else { "${s.history.len()}" }
+            draw_nav_row(mut v, p, "nav-library", "Library", lib_badge, active_sec == .Library, .OpenSection { section: .Library })
+        }
+
+        v.spacer("nav-grow", .Fill, .Fill)
+
+        // Inbox quick action + theme toggle
+        if s.inbox_count > 0 {
+            let pbtn = style_btn_primary(mut v, p)
+            v.button_box("side-inbox", "Process ${s.inbox_count} inbox", .Fill, .Hug, pbtn, .ProcessInbox)
+        }
+
+        v.row("side-utils", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            let btn = style_btn(mut v, p)
+            let theme_lbl = if s.dark_mode { "Light" } else { "Dark" }
+            v.button_box("theme-btn", theme_lbl, .Fill, .Hug, btn, .ToggleTheme)
+            v.button_box("help-btn", "?", .Fixed { pt: 36.0 }, .Hug, btn, .ToggleShortcuts)
+        }
+
+        // Album faces done progress footer
+        let prog_st = style_subcard(mut v, p)
+        let track_st = v.style(ui.Style { bg: .Some(p.line), corners: .Capsule, clip_children: true })
+        let fill_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
+        let total = s.home.album_total_faces
+        let done = s.home.album_named_faces
+        let frac = if total > 0 { std.num.clamp(done.to_f64() / total.to_f64(), 0.0, 1.0) } else { 0.0 }
+        let bar_w = (182.0 * frac).to_f32()
+        v.col("side-prog", ui.Box { w: .Fill, gap: 6.0, style: prog_st }) { mut v =>
+            v.row("sp-top", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+                v.text("sp-l", "Album faces", muted_st)
+                v.text("sp-v", "$done / $total", muted_st)
+            }
+            v.row("sp-track", ui.Box { w: .Fixed { pt: 182.0 }, h: .Fixed { pt: 5.0 }, style: track_st }) { mut v =>
+                if bar_w > 0.5f32 {
+                    v.rect("sp-fill", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 5.0 }, style: fill_st })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_nav_row(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    title: str,
+    count: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let row_st = style_nav_item(mut v, p, active)
+    let txt_st = style_text(mut v, if active { p.ink } else { p.muted }, font_label())
+    let cnt_st = style_text(mut v, if active { p.accent } else { p.muted }, font_meta())
+    v.row(key.clone(), ui.Box {
+        w: .Fill,
+        style: row_st,
+        align: .Center,
+        justify: .SpaceBetween,
+    }) { mut v =>
+        v.on_click(move msg)
+        v.text("$key-t", title, txt_st)
+        v.text("$key-c", count, cnt_st)
+    }
+}
+
+priv fn draw_main_pane(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let head_st = v.style(ui.Style {
+        bg: .Some(p.paper),
+        border: .Some(p.line),
+        border_w: 1.0,
+        pad: ui.Insets.xy(24.0, 14.0),
+    })
+    let headline_st = style_text(mut v, p.ink, font_headline())
+    let btn_st = style_btn(mut v, p)
+
+    v.col("main-pane", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Page header & section sub-tabs
+        v.col("page-head", ui.Box { w: .Fill, gap: 10.0, style: head_st }) { mut v =>
+            v.row("head-top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                v.text("page-title", route_title(s.route.clone()), headline_st)
+                v.row("head-actions", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("undo-btn", "Undo", btn_st, .UndoLast)
+                    if !s.redo_stack.is_empty() {
+                        v.button_styled("redo-btn", "Redo", btn_st, .RedoLast)
+                    }
+                    v.button_styled("refresh-btn", "Refresh", btn_st, .RefreshAll)
+                }
+            }
+            draw_section_subtabs(s, p, mut v)
+        }
+
+        // Scrollable screen body
+        v.scroll("page-scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(24.0, 20.0) }) { mut v =>
+            v.col("page-body", ui.Box { w: .Fill, max_w: 1200.0, gap: 18.0 }) { mut v =>
+                match s.route.clone() {
+                    .Home => draw_home(s, p, mut v),
+                    .Suggest => draw_suggest(s, p, mut v),
+                    .Groups => draw_groups(s, p, mut v),
+                    .Leftovers => draw_leftovers(s, p, mut v),
+                    .Check => draw_check(s, p, mut v),
+                    .People => draw_people(s, p, mut v),
+                    .PersonDetail { name } => draw_person_detail(s, p, name, mut v),
+                    .PossibleDuplicates => draw_duplicates(s, p, mut v),
+                    .IgnoredFaces => draw_ignored(s, p, mut v),
+                    .Portraits => draw_portraits(s, p, mut v),
+                    .PersonPortraits { name } => draw_person_portraits(s, p, name, mut v),
+                    .FaceSimilarity => draw_face_similarity(s, p, mut v),
+                    .Gallery => draw_gallery(s, p, mut v),
+                    .Timeline => draw_timeline(s, p, mut v),
+                    .Map => draw_map(s, p, mut v),
+                    .FamilyTree => draw_tree(s, p, mut v),
+                    .Imports => draw_imports(s, p, mut v),
+                    .ImportBatch { batch } => draw_import_batch(s, p, batch, mut v),
+                    .History => draw_history(s, p, mut v),
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_section_subtabs(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let sec = route_section(s.route.clone())
+    v.row("subtabs", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        match sec {
+            .People => {
+                draw_subtab(mut v, p, "st-ppl", "People", s.route == .People || (s.route is .PersonDetail { .. }), .Navigate { route: .People })
+                draw_subtab(mut v, p, "st-port", "Portraits", s.route == .Portraits || (s.route is .PersonPortraits { .. }), .Navigate { route: .Portraits })
+                draw_subtab(mut v, p, "st-sim", "Face similarity", s.route == .FaceSimilarity, .Navigate { route: .FaceSimilarity })
+                draw_subtab(mut v, p, "st-dup", "Duplicates (${s.duplicates.len()})", s.route == .PossibleDuplicates, .Navigate { route: .PossibleDuplicates })
+                draw_subtab(mut v, p, "st-ign", "Ignored (${s.home.ignored_faces})", s.route == .IgnoredFaces, .Navigate { route: .IgnoredFaces })
+            },
+            .Review => {
+                let sug_n = s.suggest_view.singles.len()
+                draw_subtab(mut v, p, "st-sug", "Suggested names ($sug_n)", s.route == .Suggest, .Navigate { route: .Suggest })
+                draw_subtab(mut v, p, "st-grp", "Groups (${s.clusters.clusters.len()})", s.route == .Groups, .Navigate { route: .Groups })
+                draw_subtab(mut v, p, "st-left", "Leftover faces", s.route == .Leftovers, .Navigate { route: .Leftovers })
+                draw_subtab(mut v, p, "st-chk", "Check names (${s.check_rows.len()})", s.route == .Check, .Navigate { route: .Check })
+            },
+            .Photos => {
+                draw_subtab(mut v, p, "st-gal", "Gallery", s.route == .Gallery, .Navigate { route: .Gallery })
+                draw_subtab(mut v, p, "st-tl", "Timeline", s.route == .Timeline, .Navigate { route: .Timeline })
+                draw_subtab(mut v, p, "st-map", "Map", s.route == .Map, .Navigate { route: .Map })
+            },
+            .Family => {
+                draw_subtab(mut v, p, "st-tree", "Family tree", true, .Navigate { route: .FamilyTree })
+            },
+            .Library => {
+                draw_subtab(mut v, p, "st-home", "Home", s.route == .Home, .Navigate { route: .Home })
+                draw_subtab(mut v, p, "st-imp", "Imports", s.route == .Imports || (s.route is .ImportBatch { .. }), .Navigate { route: .Imports })
+                draw_subtab(mut v, p, "st-hist", "History (${s.history.len()})", s.route == .History, .Navigate { route: .History })
+            },
+        }
+    }
+}
+
+priv fn draw_subtab(mut v: ui.View<Msg>, p: Palette, key: str, label: str, active: bool, move msg: Msg) {
+    let st = style_tab(mut v, p, active)
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn draw_selection_bar(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let wrap_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.card),
+        border: .Some(p.accent),
+        border_w: 1.5,
+        radius: 16.0,
+        shadow_blur: 18.0,
+        shadow_dy: 6.0,
+        shadow_alpha: 0.18,
+        pad: ui.Insets.xy(16.0, 10.0),
+    })
+    let title_st = style_text(mut v, p.ink, font_label())
+    let fld_st = style_field(mut v, p)
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+    let dbtn = style_btn_danger(mut v, p)
+
+    v.col("sel-overlay", ui.Box {
+        w: .Fill, h: .Fill,
+        style: wrap_st,
+        align: .Center,
+        justify: .End,
+        pad: ui.Insets.all(20.0),
+    }) { mut v =>
+        v.row("sel-bar", ui.Box { w: .Hug, gap: 10.0, align: .Center, style: bar_st }) { mut v =>
+            v.text("sel-cnt", "${s.selected_faces.len()} selected", title_st)
+            v.field("sel-input", "Person name…", s.bulk_name_draft.clone(), ui.FieldSpec {
+                w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 34.0 }, style: fld_st,
+            }) { move t => .SetBulkNameDraft { text: move t } }
+            v.button_styled("sel-name", "Name", pbtn, .BulkNameSelected)
+            v.button_styled("sel-split", "Split", btn, .BulkSplitSelected)
+            v.button_styled("sel-ign", "Ignore", btn, .BulkIgnoreSelected)
+            v.button_styled("sel-rem", "Remove name", dbtn, .BulkRemoveNameSelected)
+            v.button_styled("sel-clr", "Cancel", btn, .ClearSelection)
+        }
+    }
+}
+
+priv fn draw_photo_viewer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let scrim_st = v.style(ui.Style { bg: .Some(p.scrim), overlay: true, blocks_input: true })
+    let modal_st = v.style(ui.Style {
+        bg: .Some(p.card),
+        border: .Some(p.line),
+        border_w: 1.0,
+        radius: 16.0,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: 0.25,
+        pad: ui.Insets.all(20.0),
+    })
+    let title_st = style_text(mut v, p.ink, font_title())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let btn = style_btn(mut v, p)
+    let pbtn = style_btn_primary(mut v, p)
+    let dbtn = style_btn_danger(mut v, p)
+    let fld = style_field(mut v, p)
+    let sub_st = style_subcard(mut v, p)
+
+    // Collect faces in this photo sorted left-to-right by x0
+    let pfaces: Vec<ff.core.FaceRecord> = []
+    for f in s.faces {
+        if f.photo == s.viewer.photo_path { pfaces.push(f.clone()) }
+    }
+    pfaces.sort_by { a, b =>
+        if a.bbox[0] < b.bbox[0] { .Less } else if a.bbox[0] > b.bbox[0] { .Greater } else { .Equal }
+    }
+    let unnamed_count: u64 = 0
+    for f in pfaces {
+        if !s.labels.names.contains("${f.id}") { unnamed_count += 1 }
+    }
+
+    v.col("viewer-scrim", ui.Box {
+        w: .Fill, h: .Fill,
+        style: scrim_st,
+        align: .Center,
+        justify: .Center,
+        pad: ui.Insets.all(28.0),
+    }) { mut v =>
+        v.col("viewer-modal", ui.Box {
+            w: .Fill, h: .Fill,
+            max_w: 1120.0, max_h: 780.0,
+            gap: 14.0,
+            style: modal_st,
+        }) { mut v =>
+            // Top bar
+            v.row("vw-top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                v.col("vw-title-col", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("vw-path", ff.core.path_basename(s.viewer.photo_path), title_st)
+                    v.text("vw-sub", s.viewer.photo_path.clone(), muted_st)
+                }
+                v.row("vw-nav", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                    v.button_styled("vw-prev", "← Prev", btn, .ViewerStep { delta: -1 })
+                    v.button_styled("vw-next", "Next →", btn, .ViewerStep { delta: 1 })
+                    v.button_styled("vw-close", "Close", pbtn, .ClosePhoto)
+                }
+            }
+
+            // Body: Left photo canvas, Right faces + metadata sidebar
+            v.row("vw-body", ui.Box { w: .Fill, h: .Fill, gap: 18.0 }) { mut v =>
+                v.col("vw-left", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center, style: sub_st }) { mut v =>
+                    draw_photo_thumb(mut v, s, p, "vw-img", s.viewer.photo_path.clone(), 620.0, 480.0)
+                    if !s.viewer.status_note.is_empty() {
+                        v.text("vw-note", s.viewer.status_note.clone(), muted_st)
+                    }
+                }
+
+                v.scroll("vw-right-scroll", ui.Box { w: .Fixed { pt: 360.0 }, h: .Fill }) { mut v =>
+                    v.col("vw-right", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+                        // Faces section
+                        v.row("vw-f-hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("vw-f-t", "Faces (${pfaces.len()})", title_st)
+                            if unnamed_count > 0 {
+                                v.button_styled("vw-nobody", "Nobody else ($unnamed_count)", btn, .ViewerNobodyElse)
+                            }
+                        }
+
+                        if pfaces.is_empty() {
+                            v.text("vw-nofaces", "No detected faces in this photo.", muted_st)
+                        } else {
+                            for idx in 0..pfaces.len() {
+                                let f = pfaces[idx].clone()
+                                let fid = f.id
+                                let cur = s.labels.names.get_cloned("$fid") ?? ""
+                                let is_editing = s.viewer.naming_face_id == .Some(fid)
+                                v.col("vw-face-$fid", ui.Box { w: .Fill, gap: 6.0, style: sub_st }) { mut v =>
+                                    v.row("vw-fr-$fid", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                                        draw_face_thumb(mut v, s, p, "vw-ft-$fid", fid, 48.0, is_editing, cur.clone())
+                                        v.col("vw-fi-$fid", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                            let lbl = if cur.is_empty() { "Face ${idx + 1} · Unnamed" } else if cur == "_ignore" { "Face ${idx + 1} · Ignored" } else { "Face ${idx + 1} · $cur" }
+                                            v.text("vw-fl-$fid", lbl, body_st)
+                                            if s.attrs.get_view("$fid") is .Some(a) {
+                                                v.text("vw-fa-$fid", "Est. age ${a.age.to_i64()}", muted_st)
+                                            }
+                                        }
+                                        v.button_styled("vw-fe-$fid", if is_editing { "Editing" } else { "Name" }, btn, .ViewerStartNameFace { face_id: fid })
+                                    }
+                                    if is_editing {
+                                        v.row("vw-fedit-$fid", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                            v.field("vw-finp-$fid", "Type person name…", s.viewer.face_name_draft.clone(), ui.FieldSpec {
+                                                w: .Fill, h: .Fixed { pt: 34.0 }, style: fld,
+                                            }) { move t => .ViewerSetFaceDraft { text: move t } }
+                                            v.button_styled("vw-fsave-$fid", "Save", pbtn, .ViewerSaveFaceName {
+                                                face_id: fid, name: s.viewer.face_name_draft.clone(),
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Metadata editor
+                        v.col("vw-meta", ui.Box { w: .Fill, gap: 8.0, style: sub_st }) { mut v =>
+                            v.text("vw-m-hdr", "Photo details", title_st)
+                            v.text("vw-c-lbl", "Caption", muted_st)
+                            v.field("vw-cap", "Add a caption…", s.viewer.caption_draft.clone(), ui.FieldSpec {
+                                w: .Fill, h: .Fixed { pt: 34.0 }, style: fld,
+                            }) { move t => .ViewerSetCaption { text: move t } }
+                            v.text("vw-d-lbl", "Date (YYYY or YYYY-MM-DD)", muted_st)
+                            v.field("vw-date", "e.g. 1978", s.viewer.date_draft.clone(), ui.FieldSpec {
+                                w: .Fill, h: .Fixed { pt: 34.0 }, style: fld,
+                            }) { move t => .ViewerSetDate { text: move t } }
+                            v.row("vw-m-acts", ui.Box { w: .Fill, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                                v.button_styled("vw-save-meta", "Save details", pbtn, .ViewerSaveMeta)
+                                v.button_styled("vw-remove", "Remove photo", dbtn, .ViewerRemovePhoto)
+                            }
+                        }
+
+                        if s.cfg.fs_enabled {
+                            v.button_box("vw-fs-btn", "Tag in FamilySearch", .Fill, .Hug, btn, .ViewerToggleFsPanel)
+                            if s.viewer.fs_panel_open {
+                                v.col("vw-fs-box", ui.Box { w: .Fill, gap: 6.0, style: sub_st }) { mut v =>
+                                    v.text("vw-fs-t", "FamilySearch memory sync uses configured fs_connect_script / fs_upload_script.", muted_st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_command_palette(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let scrim_st = v.style(ui.Style { bg: .Some(p.scrim), overlay: true, blocks_input: true })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card),
+        border: .Some(p.line),
+        border_w: 1.0,
+        radius: 16.0,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: 0.24,
+        pad: ui.Insets.all(18.0),
+    })
+    let fld = style_field(mut v, p)
+    let hdr_st = style_text(mut v, p.muted, font_nav_label())
+    let row_st = style_nav_item(mut v, p, false)
+    let body_st = style_text(mut v, p.ink, font_body())
+    let meta_st = style_text(mut v, p.muted, font_meta())
+    let btn = style_btn(mut v, p)
+
+    let res = ff.ml.search_library(
+        s.palette_query, 8, 8, s.photos.view_of(), s.faces.view_of(),
+        s.labels.clone(), s.tree.clone(), s.identities.clone(),
+    )
+
+    v.col("pal-scrim", ui.Box {
+        w: .Fill, h: .Fill,
+        style: scrim_st,
+        align: .Center,
+        pad: ui.Insets { left: 24.0, top: 80.0, right: 24.0, bottom: 24.0 },
+    }) { mut v =>
+        v.col("pal-box", ui.Box { w: .Fill, max_w: 580.0, max_h: 540.0, gap: 12.0, style: card_st }) { mut v =>
+            v.row("pal-top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.field("pal-q", "Jump to person, photo, or screen…", s.palette_query.clone(), ui.FieldSpec {
+                    w: .Fill, h: .Fixed { pt: 38.0 }, style: fld,
+                }) { move t => .SetPaletteQuery { text: move t } }
+                v.button_styled("pal-close", "Esc", btn, .ClosePalette)
+            }
+
+            v.scroll("pal-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("pal-list", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                    if s.palette_query.trim().is_empty() {
+                        v.text("pal-pages-h", "JUMP TO SCREEN", hdr_st)
+                        draw_pal_route(mut v, row_st, body_st, "pal-r-grp", "Groups — name clusters", .Groups)
+                        draw_pal_route(mut v, row_st, body_st, "pal-r-sug", "Suggested names", .Suggest)
+                        draw_pal_route(mut v, row_st, body_st, "pal-r-ppl", "People", .People)
+                        draw_pal_route(mut v, row_st, body_st, "pal-r-sim", "Face similarity", .FaceSimilarity)
+                        draw_pal_route(mut v, row_st, body_st, "pal-r-gal", "Gallery", .Gallery)
+                        draw_pal_route(mut v, row_st, body_st, "pal-r-tl", "Timeline", .Timeline)
+                        draw_pal_route(mut v, row_st, body_st, "pal-r-tree", "Family tree", .FamilyTree)
+                        draw_pal_route(mut v, row_st, body_st, "pal-r-hist", "History & Undo", .History)
+                    } else {
+                        if !res.people.is_empty() {
+                            v.text("pal-ppl-h", "PEOPLE", hdr_st)
+                            for i in 0..res.people.len() {
+                                let pr = res.people[i].clone()
+                                v.row("pal-p-$i", ui.Box { w: .Fill, style: row_st, justify: .SpaceBetween }) { mut v =>
+                                    v.on_click(.Navigate { route: .PersonDetail { name: pr.name.clone() } })
+                                    v.text("pal-pn-$i", pr.name, body_st)
+                                    v.text("pal-pc-$i", "${pr.photos} photos", meta_st)
+                                }
+                            }
+                        }
+                        if !res.photos.is_empty() {
+                            v.text("pal-pho-h", "PHOTOS", hdr_st)
+                            for i in 0..res.photos.len() {
+                                let ph = res.photos[i].clone()
+                                v.row("pal-ph-$i", ui.Box { w: .Fill, style: row_st, justify: .SpaceBetween }) { mut v =>
+                                    v.on_click(.OpenPhoto { path: ph.path.clone() })
+                                    let lbl = if ph.caption.is_empty() { ff.core.path_basename(ph.path) } else { ph.caption }
+                                    v.text("pal-phn-$i", lbl, body_st)
+                                    v.text("pal-phd-$i", ff.core.path_basename(ph.path), meta_st)
+                                }
+                            }
+                        }
+                        if res.people.is_empty() && res.photos.is_empty() {
+                            v.text("pal-none", "No matching people or photos.", meta_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_pal_route(mut v: ui.View<Msg>, row_st: ui.StyleId, body_st: ui.StyleId, key: str, label: str, route: Route) {
+    v.row(key.clone(), ui.Box { w: .Fill, style: row_st }) { mut v =>
+        v.on_click(.Navigate { route: route.clone() })
+        v.text("$key-t", label, body_st)
+    }
+}
+
+priv fn draw_shortcuts_modal(_s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let scrim_st = v.style(ui.Style { bg: .Some(p.scrim), overlay: true, blocks_input: true })
+    let card_st = style_card(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let meta_st = style_text(mut v, p.accent, font_meta())
+    let btn = style_btn_primary(mut v, p)
+
+    v.col("kb-scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st, align: .Center, justify: .Center }) { mut v =>
+        v.col("kb-box", ui.Box { w: .Fixed { pt: 440.0 }, gap: 12.0, style: card_st }) { mut v =>
+            v.row("kb-hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("kb-t", "Keyboard shortcuts", title_st)
+                v.button_styled("kb-x", "Done", btn, .ToggleShortcuts)
+            }
+            draw_shortcut_row(mut v, body_st, meta_st, "kb1", "Open Command Palette", "⌘K")
+            draw_shortcut_row(mut v, body_st, meta_st, "kb2", "Undo last edit", "⌘Z")
+            draw_shortcut_row(mut v, body_st, meta_st, "kb3", "Redo", "⇧⌘Z")
+            draw_shortcut_row(mut v, body_st, meta_st, "kb4", "Previous / Next photo (in viewer)", "← / →")
+            draw_shortcut_row(mut v, body_st, meta_st, "kb5", "Close overlay or clear selection", "Esc")
+            draw_shortcut_row(mut v, body_st, meta_st, "kb6", "Toggle this help sheet", "?")
+        }
+    }
+}
+
+priv fn draw_shortcut_row(mut v: ui.View<Msg>, body_st: ui.StyleId, meta_st: ui.StyleId, key: str, desc: str, chord: str) {
+    v.row(key.clone(), ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+        v.text("$key-d", desc, body_st)
+        v.text("$key-k", chord, meta_st)
+    }
+}
+
+priv fn draw_toast(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let wrap_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let bg_col = if s.toast_is_error { p.danger_soft } else { p.ink }
+    let fg_col = if s.toast_is_error { p.danger } else { p.card }
+    let toast_st = v.style(ui.Style {
+        bg: .Some(bg_col),
+        border: .Some(if s.toast_is_error { p.danger } else { p.ink }),
+        border_w: 1.0,
+        corners: .Capsule,
+        shadow_blur: 14.0,
+        shadow_dy: 4.0,
+        shadow_alpha: 0.2,
+        pad: ui.Insets.xy(16.0, 9.0),
+    })
+    let txt_st = style_text(mut v, fg_col, font_label())
+    let act_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        color: .Some(p.accent_ink),
+        font: font_meta(),
+        corners: .Capsule,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+
+    v.col("toast-wrap", ui.Box {
+        w: .Fill, h: .Fill,
+        style: wrap_st,
+        align: .End,
+        justify: .End,
+        pad: ui.Insets.all(22.0),
+    }) { mut v =>
+        v.row("toast", ui.Box { w: .Hug, gap: 10.0, align: .Center, style: toast_st }) { mut v =>
+            v.text("toast-msg", s.toast_msg.clone(), txt_st)
+            if s.toast_can_undo {
+                v.button_styled("toast-undo", "Undo", act_st, .UndoLast)
+            }
+            v.button_styled("toast-x", "×", txt_st, .DismissToast)
+        }
+    }
+}

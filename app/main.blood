@@ -1,0 +1,447 @@
+namespace ff.app
+
+// Unified CLI + native desktop GUI entry point for Family Faces (100% pure Blood, zero Python).
+
+pub struct CliArgs {
+    pub command: str = ""
+    pub library: str = ""
+    pub data: str = ""
+    pub no_scan: bool = false
+    pub apply: bool = false
+    pub only_unnamed: bool = false
+    pub show_help: bool = false
+    pub show_version: bool = false
+    pub positional: Vec<str> = []
+}
+
+pub fn parse_cli_args(args: [str]) -> CliArgs {
+    let out = CliArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            out.show_help = true
+            i += 1
+        } else if a == "-V" || a == "--version" {
+            out.show_version = true
+            i += 1
+        } else if a == "--no-scan" {
+            out.no_scan = true
+            i += 1
+        } else if a == "--apply" {
+            out.apply = true
+            i += 1
+        } else if a == "--only-unnamed" {
+            out.only_unnamed = true
+            i += 1
+        } else if a == "--library" && i + 1 < args.len() {
+            out.library = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--library=") {
+            out.library = a[10..a.len()].clone()
+            i += 1
+        } else if a == "--data" && i + 1 < args.len() {
+            out.data = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--data=") {
+            out.data = a[7..a.len()].clone()
+            i += 1
+        } else if !a.starts_with("-") && out.command.is_empty() {
+            out.command = a.clone()
+            i += 1
+        } else {
+            out.positional.push(a.clone())
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn usage_text() -> str {
+    """
+    Family Faces — Native Blood family photo face organizer & genealogy app
+
+    Usage:
+      family-faces [--library DIR] [--data DIR] [--no-scan]
+      family-faces <command> [options]
+
+    Commands:
+      (default)               Launch the native desktop GUI (auto-scans if clusters.json is missing)
+      scan                    Detect & embed new photos, cluster faces, and build the 2D face map
+      embed                   Detect faces and compute ArcFace embeddings via ONNX Runtime
+      cluster [THRESH]        Cluster face embeddings (default 0.55; optional --only-unnamed)
+      map                     Project face embeddings to 2D (UMAP) and generate atlas.jpg
+      attrs                   Run face attribute, quality, and age estimation (genderage / MiVOLO)
+      age                     Alias for attrs (age estimation pass)
+      orient [--apply]        Detect sideways/upside-down photos (add --apply to rotate on disk)
+      rotate [--apply]        Alias for orient
+      reembed                 Re-embed faces with AdaFace and build 50/50 combined embeddings
+      bakeoff                 Run 5-fold cross-validation prototype accuracy bakeoff
+      import-inbox            Convert and import photos waiting in <library>/Inbox
+      export                  Export hard-linked _by_person/ folders and people_in_photos.csv
+      gedcom [OUT.ged]        Export tree.json to GEDCOM 5.5.1 (stdout or file path)
+      status                  Print library statistics and ONNX Runtime status
+
+    Options:
+      --library DIR           Path to photo album folder (saved to settings.json)
+      --data DIR              Override data directory (default: <library>/.family-faces)
+      --no-scan               Open the GUI directly without auto-scanning
+      --apply                 Apply disk changes (for orient / rotate)
+      --only-unnamed          Cluster only unnamed faces (for cluster)
+      -V, --version           Print version
+      -h, --help              Show this help
+    """
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_out("$s\n")).is_ok()
+}
+
+priv fn resolve_effective_config(cli: CliArgs, persist: bool) -> ff.core.AppConfig needs { std.sys.Env, std.sys.Fs } {
+    let cwd = std.sys.Env.var("PWD") ?? "."
+    let cfg = ff.core.resolve_config(cwd)
+    if !cli.library.trim().is_empty() {
+        let clean_lib = ff.core.resolve_clean_path(cli.library.trim())
+        let data_dir = if !cli.data.trim().is_empty() {
+            ff.core.resolve_clean_path(cli.data.trim())
+        } else {
+            std.path.join(clean_lib, ".family-faces")
+        }
+        if persist {
+            let updates: Map<str, std.json.Value> = Map.new()
+            updates.insert("library", .Str { value: clean_lib.clone() })
+            if !cli.data.trim().is_empty() {
+                updates.insert("data", .Str { value: data_dir.clone() })
+            }
+            let _ = try ff.core.save_settings_updates(cfg.config_path, updates)
+        }
+        cfg.library = clean_lib.clone()
+        cfg.data = data_dir
+        cfg.configured = true
+        cfg.legacy = false
+        if cfg.album_name.is_empty() {
+            cfg.album_name = ff.core.path_basename(clean_lib)
+        }
+    } else if !cli.data.trim().is_empty() {
+        cfg.data = ff.core.resolve_clean_path(cli.data.trim())
+    }
+    cfg
+}
+
+priv fn run_cluster_cmd(cfg: ff.core.AppConfig, cli: CliArgs) needs { std.sys.Fs, std.sys.Stdio } fails { ff.core.Error } {
+    let thresh = if !cli.positional.is_empty() {
+        (try std.num.parse_f64(cli.positional[0])).ok() ?? ff.ml.DEFAULT_CLUSTER_THRESHOLD
+    } else {
+        ff.ml.DEFAULT_CLUSTER_THRESHOLD
+    }
+    let photos = ff.core.load_photos(cfg.clone())?
+    let faces = ff.core.load_faces(cfg.data)?
+    let emb = ff.core.load_embeddings(std.path.join(cfg.data, "embeddings.npy"))?
+    let labels = (try ff.core.load_labels(cfg.data)).ok() ?? ff.core.LabelsDoc {}
+    let tree = (try ff.core.load_tree(cfg.data)).ok() ?? ff.core.TreeDoc {}
+    let identities = (try ff.core.load_people(cfg.data)).ok() ?? ff.core.PeopleDoc {}
+    let scope = (try ff.fs.load_scope(cfg.data, photos.view_of(), identities, tree, .None)).ok() ?? ff.fs.MatchingScope { branch: "all" }
+
+    let excluded: Set<i64> = Set.new()
+    if cli.only_unnamed {
+        for fk in labels.names.keys_view() {
+            if (try std.num.parse_i64(fk)).ok() is .Some(fid) { let _ = excluded.insert(fid) }
+        }
+    }
+    for r in labels.rejected { let _ = excluded.insert(r) }
+
+    let caps = ff.core.photos_captions(photos.view_of())
+    let doc = ff.ml.build_clusters(faces.view_of(), emb, caps, excluded, scope, thresh)
+    let out_path = std.path.join(cfg.data, "clusters.json")
+    ff.core.save_clusters(out_path, doc.clone())?
+    println("Clustered ${faces.len()} face(s) into ${doc.clusters.len()} group(s) at threshold $thresh.")
+}
+
+priv fn run_map_cmd(cfg: ff.core.AppConfig) needs { std.sys.Fs, std.sys.Stdio } fails { ff.core.Error } {
+    let emb = ff.core.load_embeddings(std.path.join(cfg.data, "embeddings.npy"))?
+    let doc = ff.ml.build_face_map_and_atlas(cfg.data, emb)?
+    println("Built 2D face map with ${doc.xy.len()} point(s) in ${cfg.data}/map.json.")
+}
+
+priv fn run_embed_cmd(cfg: ff.core.AppConfig) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ff.ort.OrtEngine } fails { ff.core.Error } {
+    let models = ff.ort.resolve_model_paths(cfg.clone())
+    let rep = ff.ort.embed_library(cfg, models)?
+    println("Scanned ${rep.photos_scanned} photo(s), added ${rep.faces_added} face(s).")
+}
+
+priv fn run_attrs_cmd(cfg: ff.core.AppConfig) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ff.ort.OrtEngine } fails { ff.core.Error } {
+    let models = ff.ort.resolve_model_paths(cfg.clone())
+    let faces = ff.core.load_faces(cfg.data)?
+    let attrs = (try ff.core.load_attrs(cfg.data)).ok() ?? Map.new()
+    let ga_opt = (try ff.ort.OrtEngine.open_session(models.genderage, true, 2)).ok()
+    let miv_opt = (try ff.ort.OrtEngine.open_session(models.mivolo, true, 2)).ok()
+    defer {
+        if ga_opt is .Some(h) { ff.ort.OrtEngine.close_session(h) }
+        if miv_opt is .Some(h) { ff.ort.OrtEngine.close_session(h) }
+    }
+
+    let img_cache: Map<str, image.Image> = Map.new()
+    let updated: u64 = 0
+    for f in faces {
+        let key = "${f.id}"
+        let cur = attrs.get_cloned(key) ?? ff.core.FaceAttr {}
+        if cur.has_age && cur.sharp > 0.0 && (miv_opt.is_none() || cur.has_age_mivolo) { continue }
+        let .Some(full) = (try ff.core.safe_abspath(cfg.library, f.photo)).ok() else { continue }
+        let img = if img_cache.get_cloned(full) is .Some(cached) {
+            cached
+        } else {
+            let raw = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
+            let .Some(dec) = (try ff.core.decode_upright_image(raw.view_of())).ok() else { continue }
+            if img_cache.len() > 8 { img_cache.clear() }
+            img_cache.insert(full.clone(), dec.clone())
+            dec
+        }
+
+        let .Some(thumb) = (try ff.ort.crop_face_thumb_160(img, f.bbox)).ok() else { continue }
+        let (sharp, bright, contrast) = ff.ml.portrait_crop_quality(thumb)
+        cur.sharp = sharp
+        cur.bright = bright
+        cur.contrast = contrast
+        if cur.has_kps { cur.frontal = ff.ml.is_frontal_kps(cur.kps) }
+
+        if ga_opt is .Some(ga_s) && !cur.has_age {
+            if (try ff.ort.estimate_genderage(ga_s, img.clone(), f.bbox)).ok() is .Some((sex, age)) {
+                cur.sex = sex
+                cur.age = age
+                cur.has_age = true
+            }
+        }
+        if miv_opt is .Some(miv_s) && !cur.has_age_mivolo {
+            if (try ff.ort.estimate_age_mivolo(miv_s, img.clone(), f.bbox)).ok() is .Some(.Some(mage)) {
+                cur.age_mivolo = mage
+                cur.has_age_mivolo = true
+                cur.age = mage
+                cur.has_age = true
+            }
+        }
+        attrs.insert(move key, move cur)
+        updated += 1
+    }
+    ff.core.save_attrs(cfg.data, attrs)?
+    println("Updated attributes for $updated face(s).")
+}
+
+priv fn run_orient_cmd(cfg: ff.core.AppConfig, apply: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ff.ort.OrtEngine } fails { ff.core.Error } {
+    let models = ff.ort.resolve_model_paths(cfg.clone())
+    let det_s = ff.ort.OrtEngine.open_session(models.det_10g, true, 2)?
+    defer ff.ort.OrtEngine.close_session(det_s)
+
+    let photos = ff.core.load_photos(cfg.clone())?
+    let skip_set: Set<str> = Set.new()
+    for sp in cfg.rotate_skip { let _ = skip_set.insert(sp.clone()) }
+
+    let flagged: u64 = 0
+    let applied: u64 = 0
+    for i in 0..photos.len() {
+        let ph = photos[i].clone()
+        if skip_set.contains(ph.path) { continue }
+        let .Some(full) = (try ff.core.safe_abspath(cfg.library, ph.path)).ok() else { continue }
+        let raw = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
+        let .Some(img) = (try ff.core.decode_upright_image(raw.view_of())).ok() else { continue }
+        let .Some((turn, _scores)) = (try ff.ort.detect_upright_turn(det_s, img, true)).ok() else { continue }
+        if turn != 0 {
+            flagged += 1
+            println("${ph.path}: suggested ${turn}° CW")
+            if apply {
+                match try ff.ort.rotate_image_file_on_disk(full, turn) {
+                    .Ok(_) => {
+                        photos[i].turned = (photos[i].turned + turn) % 360
+                        applied += 1
+                    },
+                    .Err(e) => println("  failed to rotate ${ph.path}: $e"),
+                }
+            }
+        }
+    }
+    if apply && applied > 0 {
+        ff.core.save_photos(cfg.data, photos.view_of())?
+    }
+    println("Orientation scan done: $flagged flagged, $applied rotated.")
+}
+
+priv fn run_reembed_cmd(cfg: ff.core.AppConfig) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ff.ort.OrtEngine } fails { ff.core.Error } {
+    let models = ff.ort.resolve_model_paths(cfg.clone())
+    let rec_s = ff.ort.OrtEngine.open_session(models.adaface, true, 2)?
+    defer ff.ort.OrtEngine.close_session(rec_s)
+
+    let faces = ff.core.load_faces(cfg.data)?
+    let primary = ff.core.load_embeddings(std.path.join(cfg.data, "embeddings.npy"))?
+    let aligned_dir = std.path.join(cfg.data, "aligned")
+
+    let ada = ff.core.Float32Matrix.empty(512)
+    let ok_rows: u64 = 0
+    for f in faces {
+        let ap = std.path.join(aligned_dir, "${f.id}.jpg")
+        let vec = if (try std.sys.Fs.read(ap)).ok() is .Some(raw) {
+            if (try ff.core.decode_upright_image(raw.view_of())).ok() is .Some(img) {
+                (try ff.ort.compute_face_embedding_112(rec_s, img)).ok() ?? Vec.filled<f32>(512, 0.0f32)
+            } else { Vec.filled<f32>(512, 0.0f32) }
+        } else { Vec.filled<f32>(512, 0.0f32) }
+        if vec.len() == 512 {
+            let has_nz = false
+            for x in vec { if x != 0.0f32 { has_nz = true; break } }
+            if has_nz { ok_rows += 1 }
+            let _ = try ada.push_row(vec.view_of())
+        } else {
+            let z = Vec.filled<f32>(512, 0.0f32)
+            let _ = try ada.push_row(z.view_of())
+        }
+    }
+    ff.core.save_embeddings(std.path.join(cfg.data, "embeddings_adaface.npy"), ada.clone())?
+    if primary.rows == ada.rows && primary.cols == 512 {
+        let comb = ff.core.Float32Matrix.empty(1024)
+        for r in 0..primary.rows {
+            let row = ff.ml.combine_embeddings_50_50(primary.row_view(r), ada.row_view(r))
+            comb.push_row(row.view_of())?
+        }
+        ff.core.save_embeddings(std.path.join(cfg.data, "embeddings_5050.npy"), comb)?
+    }
+    println("Re-embedded $ok_rows/${faces.len()} face(s) with AdaFace and updated embeddings_5050.npy.")
+}
+
+priv fn run_bakeoff_cmd(cfg: ff.core.AppConfig) needs { std.sys.Fs, std.sys.Stdio } fails { ff.core.Error } {
+    let photos = ff.core.load_photos(cfg.clone())?
+    let faces = ff.core.load_faces(cfg.data)?
+    let emb = ff.core.load_embeddings(std.path.join(cfg.data, "embeddings.npy"))?
+    let attrs = (try ff.core.load_attrs(cfg.data)).ok() ?? Map.new()
+    let labels = (try ff.core.load_labels(cfg.data)).ok() ?? ff.core.LabelsDoc {}
+
+    let m = ff.ort.bakeoff_evaluate(photos.view_of(), faces.view_of(), emb, attrs, labels)
+    println("Primary embeddings (${m.evaluated} evaluated): all=${ff.ui.format_pct(m.all_acc)} children=${ff.ui.format_pct(m.children_acc)} small=${ff.ui.format_pct(m.small_acc)} adults=${ff.ui.format_pct(m.adults_acc)}")
+
+    let comb_p = std.path.join(cfg.data, "embeddings_5050.npy")
+    if (std.sys.Fs.exists(comb_p) catch { std.sys.IoError { .. } => false }) {
+        if (try ff.core.load_embeddings(comb_p)).ok() is .Some(cemb) {
+            let cm = ff.ort.bakeoff_evaluate(photos.view_of(), faces.view_of(), cemb, attrs, labels)
+            println("50/50 ArcFace+AdaFace (${cm.evaluated} evaluated): all=${ff.ui.format_pct(cm.all_acc)} children=${ff.ui.format_pct(cm.children_acc)} small=${ff.ui.format_pct(cm.small_acc)} adults=${ff.ui.format_pct(cm.adults_acc)}")
+        }
+    }
+}
+
+priv fn run_export_cmd(cfg: ff.core.AppConfig) needs { std.sys.Fs, std.sys.Stdio } fails { ff.core.Error } {
+    let photos = ff.core.load_photos(cfg.clone())?
+    let faces = ff.core.load_faces(cfg.data)?
+    let labels = (try ff.core.load_labels(cfg.data)).ok() ?? ff.core.LabelsDoc {}
+    let rep = ff.core.export_by_person(cfg, photos.view_of(), faces.view_of(), labels)?
+    println("Exported ${rep.people_dirs} person folder(s) and ${rep.photos_written} hard-link(s) to ${rep.out_dir}.")
+}
+
+priv fn run_gedcom_cmd(cfg: ff.core.AppConfig, cli: CliArgs) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ff.core.Error } {
+    let tree = ff.core.load_tree(cfg.data)?
+    let identities = (try ff.core.load_people(cfg.data)).ok() ?? ff.core.PeopleDoc {}
+    let fs_ids: Map<str, str> = Map.new()
+    for n in identities.entries.keys_view() {
+        if identities.entries.get_view(n) is .Some(id) {
+            if !id.familysearch_id.is_empty() { fs_ids.insert(n.clone(), id.familysearch_id.clone()) }
+        }
+    }
+    let ged = ff.core.export_gedcom_today(tree, Map.new(), fs_ids)
+    if !cli.positional.is_empty() {
+        let out_p = cli.positional[0]
+        std.sys.Fs.write_atomic(out_p, std.bytes.of_str(ged)) catch { e => fail ff.core.io_err(e) }
+        println("Wrote GEDCOM 5.5.1 to $out_p")
+    } else {
+        let _ = (try std.sys.Stdio.write_out(ged)).is_ok()
+    }
+}
+
+priv fn run_import_inbox_cmd(cfg: ff.core.AppConfig) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, ff.ort.OrtEngine } fails { ff.core.Error } {
+    let models = ff.ort.resolve_model_paths(cfg)
+    let rep = ff.ort.run_inbox_pipeline(cfg, models)?
+    println("Import complete (batch ${rep.batch}): added=${rep.added}, faces=${rep.faces_added}, auto_named=${rep.auto_named}, duplicates=${rep.duplicates}, failed=${rep.failed}.")
+}
+
+priv fn run_status_cmd(cfg: ff.core.AppConfig) needs { std.sys.Fs, std.sys.Stdio, ff.ort.OrtEngine } {
+    let photos = (try ff.core.load_photos(cfg)).ok() ?? []
+    let faces = (try ff.core.load_faces(cfg.data)).ok() ?? []
+    let labels = (try ff.core.load_labels(cfg.data)).ok() ?? ff.core.LabelsDoc {}
+    let tree = (try ff.core.load_tree(cfg.data)).ok() ?? ff.core.TreeDoc {}
+    let clusters = (try ff.core.load_clusters(cfg.data)).ok() ?? ff.core.ClustersDoc {}
+    let inbox_n = ff.ort.count_inbox_photos(cfg.library)
+    let ort_ok = ff.ort.OrtEngine.is_available()
+    println("Family Faces ${ff.core.version()} (Blood native)")
+    println("  Library:      ${if cfg.library.is_empty() { "(unconfigured)" } else { cfg.library.clone() }}")
+    println("  Data dir:     ${cfg.data}")
+    println("  ONNX Runtime: ${if ort_ok { "available" } else { "not loaded (set ONNXRUNTIME_LIB or install onnxruntime)" }}")
+    println("  Photos:       ${photos.len()} (${inbox_n} waiting in Inbox)")
+    println("  Faces:        ${faces.len()} (${labels.names.len()} labeled)")
+    println("  Groups:       ${clusters.clusters.len()}")
+    println("  Family tree:  ${tree.people.len()} people, ${tree.parents.len()} parent links, ${tree.partners.len()} partner links")
+}
+
+/// Dispatch CLI subcommands (returns exit status; returns `255u8` when GUI should launch).
+pub fn dispatch_cli(
+    args: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, ff.ort.OrtEngine } {
+    let cli = parse_cli_args(args)
+    if cli.show_help || cli.command == "help" {
+        println(usage_text())
+        return 0u8
+    }
+    if cli.show_version || cli.command == "version" {
+        println("family-faces ${ff.core.version()} (Blood native)")
+        return 0u8
+    }
+
+    let cfg = resolve_effective_config(cli.clone(), false)
+    let res = try {
+        match cli.command {
+            "scan" => {
+                run_embed_cmd(cfg.clone())?
+                run_cluster_cmd(cfg.clone(), cli)?
+                run_map_cmd(cfg)?
+            },
+            "embed" => run_embed_cmd(cfg)?,
+            "cluster" => run_cluster_cmd(cfg, cli)?,
+            "map" => run_map_cmd(cfg)?,
+            "attrs" | "age" => run_attrs_cmd(cfg)?,
+            "orient" | "rotate" => run_orient_cmd(cfg, cli.apply)?,
+            "reembed" => run_reembed_cmd(cfg)?,
+            "bakeoff" => run_bakeoff_cmd(cfg)?,
+            "export" => run_export_cmd(cfg)?,
+            "gedcom" => run_gedcom_cmd(cfg, cli)?,
+            "import-inbox" => run_import_inbox_cmd(cfg)?,
+            "status" | "info" => run_status_cmd(cfg),
+            "" => {
+                let clusters_p = std.path.join(cfg.data, "clusters.json")
+                let has_clusters = std.sys.Fs.exists(clusters_p) catch { std.sys.IoError { .. } => false }
+                if !cli.no_scan && !has_clusters && !cfg.library.is_empty() && ff.ort.OrtEngine.is_available() {
+                    let _ = try run_embed_cmd(cfg.clone())
+                    let _ = try run_cluster_cmd(cfg.clone(), cli)
+                    let _ = try run_map_cmd(cfg.clone())
+                }
+                return 255u8
+            },
+            other => {
+                println("Unknown command: $other\nRun `family-faces --help` for usage.")
+                return 2u8
+            },
+        }
+    }
+    match res {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            println("Error: $e")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ff.ort.OrtSys, ff.ort.OrtEngine.Live, ui.WindowHost } {
+        let args = std.os.args()
+        let rc = dispatch_cli(args.view_of())
+        if rc == 255u8 {
+            let cli = parse_cli_args(args.view_of())
+            let cfg = resolve_effective_config(cli, true)
+            ff.ui.run_desktop_app(cfg)
+        } else {
+            rc
+        }
+    }
+}

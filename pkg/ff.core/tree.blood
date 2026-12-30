@@ -1,0 +1,352 @@
+namespace ff.core
+
+// Family tree storage (`tree.json`), optimistic versioning, rename/merge, and GEDCOM 5.5.1 export
+// (parity with `tree.py`).
+
+pub fn sanitize_tree(doc: TreeDoc) -> TreeDoc {
+    let people: Map<str, TreePerson> = Map.new()
+    for name in doc.people.keys_view() {
+        if doc.people.get_view(name) is .Some(p) {
+            let sex = if p.sex == "M" || p.sex == "F" { p.sex.clone() } else { "" }
+            people.insert(name.clone(), TreePerson {
+                born: truncate_chars(p.born.clone(), 20),
+                died: truncate_chars(p.died.clone(), 20),
+                sex,
+            })
+        }
+    }
+
+    let parent_seen: Set<str> = Set.new()
+    let parents: Vec<(str, str)> = []
+    for edge in doc.parents {
+        let a = edge.0
+        let b = edge.1
+        if a == b || !people.contains(a) || !people.contains(b) { continue }
+        let key = "${a}\x00${b}"
+        if !parent_seen.contains(key) {
+            parent_seen.insert(move key)
+            parents.push((a.clone(), b.clone()))
+        }
+    }
+    parents.sort_by { x, y =>
+        let c = x.0.cmp(y.0)
+        if c is .Equal { x.1.cmp(y.1) } else { c }
+    }
+
+    let partner_seen: Set<str> = Set.new()
+    let partners: Vec<(str, str)> = []
+    for edge in doc.partners {
+        let a0 = edge.0.clone()
+        let b0 = edge.1.clone()
+        if a0 == b0 || !people.contains(a0) || !people.contains(b0) { continue }
+        let (a, b) = if a0.cmp(b0) is .Greater { (b0, a0) } else { (a0, b0) }
+        let key = "${a}\x00${b}"
+        if !partner_seen.contains(key) {
+            partner_seen.insert(move key)
+            partners.push((a.clone(), b.clone()))
+        }
+    }
+    partners.sort_by { x, y =>
+        let c = x.0.cmp(y.0)
+        if c is .Equal { x.1.cmp(y.1) } else { c }
+    }
+
+    TreeDoc { people, parents, partners }
+}
+
+pub fn parse_tree_json(text: str) -> TreeDoc fails { Error } {
+    let val = std.json.Value.parse(text) catch { e => fail json_err(e) }
+    let people: Map<str, TreePerson> = Map.new()
+    if val.get_view("people") is .Some(pv) {
+        match pv.to_owned() {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let v = values[i]
+                    people.insert(keys[i].clone(), TreePerson {
+                        born: json_str_or(v, "born", ""),
+                        died: json_str_or(v, "died", ""),
+                        sex: json_str_or(v, "sex", ""),
+                    })
+                }
+            },
+            _ => {},
+        }
+    }
+    let parents: Vec<(str, str)> = []
+    if val.get_view("parents") is .Some(pv) {
+        for i in 0..pv.len() {
+            if pv.at_view(i) is .Some(pair) {
+                if pair.is_array() && pair.len() == 2 {
+                    let a = if pair.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+                    let b = if pair.at_view(1) is .Some(x) { x.as_str() ?? "" } else { "" }
+                    if !a.is_empty() && !b.is_empty() { parents.push((move a, move b)) }
+                }
+            }
+        }
+    }
+    let partners: Vec<(str, str)> = []
+    if val.get_view("partners") is .Some(pv) {
+        for i in 0..pv.len() {
+            if pv.at_view(i) is .Some(pair) {
+                if pair.is_array() && pair.len() == 2 {
+                    let a = if pair.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+                    let b = if pair.at_view(1) is .Some(x) { x.as_str() ?? "" } else { "" }
+                    if !a.is_empty() && !b.is_empty() { partners.push((move a, move b)) }
+                }
+            }
+        }
+    }
+    TreeDoc { people, parents, partners }
+}
+
+pub fn encode_tree_json(doc: TreeDoc) -> str {
+    let clean = sanitize_tree(doc)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"people\":{")
+    let first = true
+    for name in clean.people.keys_view() {
+        if clean.people.get_view(name) is .Some(p) {
+            if !first { out.push_byte(',') }
+            push_json_str(mut out, name)
+            out.push_str(":{\"born\":")
+            push_json_str(mut out, p.born.clone())
+            out.push_str(",\"died\":")
+            push_json_str(mut out, p.died.clone())
+            out.push_str(",\"sex\":")
+            push_json_str(mut out, p.sex.clone())
+            out.push_byte('}')
+            first = false
+        }
+    }
+    out.push_str("},\"parents\":[")
+    for i in 0..clean.parents.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        push_json_str(mut out, clean.parents[i].0)
+        out.push_byte(',')
+        push_json_str(mut out, clean.parents[i].1)
+        out.push_byte(']')
+    }
+    out.push_str("],\"partners\":[")
+    for i in 0..clean.partners.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        push_json_str(mut out, clean.partners[i].0)
+        out.push_byte(',')
+        push_json_str(mut out, clean.partners[i].1)
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+    let compact = out.to_str() ?? "{\"people\":{},\"parents\":[],\"partners\":[]}"
+    std.json.format_pretty_with(compact, std.json.PrettyOptions { indent: 1 }) catch { std.json.Bad { .. } => compact }
+}
+
+pub fn load_tree(data_dir: str) -> TreeDoc needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(data_dir, "tree.json")
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return TreeDoc {} }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail .Io { message: "$p: $kind" },
+        std.Malformed { .. } => fail .Malformed { message: "tree.json not UTF-8" },
+    }
+    parse_tree_json(text)?
+}
+
+pub fn save_tree(data_dir: str, doc: TreeDoc) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let path = std.path.join(data_dir, "tree.json")
+    let text = encode_tree_json(doc)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { e => fail io_err(e) }
+}
+
+/// First 16 hex chars of SHA-1 of `tree.json` raw bytes, or `"none"` when absent.
+pub fn tree_version(data_dir: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(data_dir, "tree.json")
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "none" }
+    let hex = sha1_hex(bytes)
+    if hex.len() >= 16 { hex[0..16].clone() } else { hex }
+}
+
+/// Rename/merge `old_name` into `new_name` in `TreeDoc` (survivor's non-empty fields win).
+pub fn rename_in_tree_doc(mut doc: TreeDoc, old_name: str, new_name: str) -> bool {
+    let .Some(old_p) = doc.people.remove(old_name) else { return false }
+    if doc.people.get_cloned(new_name) is .Some(cur) {
+        let merged = TreePerson {
+            born: if !cur.born.is_empty() { cur.born } else { old_p.born },
+            died: if !cur.died.is_empty() { cur.died } else { old_p.died },
+            sex: if !cur.sex.is_empty() { cur.sex } else { old_p.sex },
+        }
+        doc.people.insert(new_name.clone(), move merged)
+    } else {
+        doc.people.insert(new_name.clone(), move old_p)
+    }
+    let new_parents: Vec<(str, str)> = []
+    for edge in doc.parents {
+        let a = if edge.0 == old_name { new_name.clone() } else { edge.0.clone() }
+        let b = if edge.1 == old_name { new_name.clone() } else { edge.1.clone() }
+        new_parents.push((move a, move b))
+    }
+    let new_partners: Vec<(str, str)> = []
+    for edge in doc.partners {
+        let a = if edge.0 == old_name { new_name.clone() } else { edge.0.clone() }
+        let b = if edge.1 == old_name { new_name.clone() } else { edge.1.clone() }
+        new_partners.push((move a, move b))
+    }
+    let clean = sanitize_tree(TreeDoc { people: doc.people, parents: new_parents, partners: new_partners })
+    doc.people = clean.people
+    doc.parents = clean.parents
+    doc.partners = clean.partners
+    true
+}
+
+priv struct GedFam {
+    key: str
+    parents: Vec<str>
+    children: Vec<str>
+}
+
+priv fn fam_key(ps: [str]) -> str {
+    let sorted: Vec<str> = []
+    for p in ps { sorted.push(p.clone()) }
+    sorted.sort()
+    std.text.join(sorted, "\x00")
+}
+
+priv fn sex_rank(s: str) -> u64 {
+    if s == "M" { 0 } else if s == "F" { 1 } else { 2 }
+}
+
+/// Export a `TreeDoc` to GEDCOM 5.5.1 UTF-8 format (exact parity with `tree.py:gedcom`).
+pub fn export_gedcom(doc: TreeDoc, sex_guess: Map<str, str>, fs_ids: Map<str, str>, date_header: str) -> str {
+    let clean = sanitize_tree(doc)
+    let names: Vec<str> = []
+    for n in clean.people.keys_view() { names.push(n.clone()) }
+    names.sort()
+
+    let iid: Map<str, str> = Map.new()
+    let eff_sex: Map<str, str> = Map.new()
+    for i in 0..names.len() {
+        let n = names[i]
+        iid.insert(n.clone(), "@I${i + 1}@")
+        let explicit = if clean.people.get_view(n) is .Some(p) { p.sex.clone() } else { "" }
+        let s = if !explicit.is_empty() { explicit } else { sex_guess.get_cloned(n) ?? "" }
+        eff_sex.insert(n.clone(), move s)
+    }
+
+    // Group parents_of[child]
+    let parents_of: Map<str, Vec<str>> = Map.new()
+    for edge in clean.parents {
+        let p = edge.0
+        let c = edge.1
+        let cur = parents_of.get_cloned(c) ?? []
+        if !cur.contains(p) { cur.push(p.clone()) }
+        parents_of.insert(c.clone(), move cur)
+    }
+
+    // Build families in insertion order: partners first, then parent sets of children
+    let fams: Vec<GedFam> = []
+    let fam_idx: Map<str, u64> = Map.new()
+    for edge in clean.partners {
+        let ps: Vec<str> = [edge.0.clone(), edge.1.clone()]
+        ps.sort()
+        let fk = fam_key(ps.view_of())
+        if !fam_idx.contains(fk) {
+            fam_idx.insert(fk.clone(), fams.len())
+            fams.push(GedFam { key: move fk, parents: move ps, children: [] })
+        }
+    }
+    for c in parents_of.keys_view() {
+        if parents_of.get_cloned(c) is .Some(ps0) {
+            let ps = ps0
+            ps.sort()
+            let fk = fam_key(ps.view_of())
+            if fam_idx.get_cloned(fk) is .Some(idx) {
+                fams[idx].children.push(c.clone())
+            } else {
+                fam_idx.insert(fk.clone(), fams.len())
+                fams.push(GedFam { key: move fk, parents: move ps, children: [c.clone()] })
+            }
+        }
+    }
+
+    let lines: Vec<str> = [
+        "0 HEAD",
+        "1 SOUR FamilyFaces",
+        "1 GEDC",
+        "2 VERS 5.5.1",
+        "2 FORM LINEAGE-LINKED",
+        "1 CHAR UTF-8",
+        "1 DATE $date_header",
+    ]
+
+    for n in names {
+        let id = iid.get_cloned(n) ?? "@I0@"
+        lines.push("0 $id INDI")
+        let parts: Vec<str> = []
+        for tok in collapse_ws(n).split(" ") {
+            if !tok.is_empty() { parts.push(tok.clone()) }
+        }
+        let (given, surname) = if parts.len() > 1 {
+            let g_parts: Vec<str> = []
+            for j in 0..(parts.len() - 1) { g_parts.push(parts[j].clone()) }
+            (std.text.join(g_parts, " "), parts[parts.len() - 1].clone())
+        } else {
+            (n.clone(), "")
+        }
+        lines.push("1 NAME $given /$surname/")
+        let sx = eff_sex.get_cloned(n) ?? ""
+        if !sx.is_empty() { lines.push("1 SEX $sx") }
+        let fsid = fs_ids.get_cloned(n) ?? ""
+        if !fsid.is_empty() { lines.push("1 _FSFTID $fsid") }
+        if clean.people.get_view(n) is .Some(info) {
+            if !info.born.is_empty() {
+                lines.push("1 BIRT")
+                lines.push("2 DATE ${info.born}")
+            }
+            if !info.died.is_empty() {
+                lines.push("1 DEAT")
+                lines.push("2 DATE ${info.died}")
+            }
+        }
+        for fi in 0..fams.len() {
+            let fid = "@F${fi + 1}@"
+            if fams[fi].parents.contains(n) {
+                lines.push("1 FAMS $fid")
+            }
+            if fams[fi].children.contains(n) {
+                lines.push("1 FAMC $fid")
+            }
+        }
+    }
+
+    for fi in 0..fams.len() {
+        let fid = "@F${fi + 1}@"
+        lines.push("0 $fid FAM")
+        let ps = fams[fi].parents.clone()
+        ps.sort_by { a, b =>
+            let ra = sex_rank(eff_sex.get_cloned(a) ?? "")
+            let rb = sex_rank(eff_sex.get_cloned(b) ?? "")
+            let c = ra.cmp(rb)
+            if c is .Equal { a.cmp(b) } else { c }
+        }
+        for i in 0..ps.len() {
+            let p = ps[i]
+            let sx = eff_sex.get_cloned(p) ?? ""
+            let role = if sx == "M" { "HUSB" } else if sx == "F" { "WIFE" } else if i == 0 { "HUSB" } else { "WIFE" }
+            let pid = iid.get_cloned(p) ?? "@I0@"
+            lines.push("1 $role $pid")
+        }
+        let kids = fams[fi].children.clone()
+        kids.sort()
+        for c in kids {
+            let cid = iid.get_cloned(c) ?? "@I0@"
+            lines.push("1 CHIL $cid")
+        }
+    }
+
+    lines.push("0 TRLR")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn export_gedcom_today(doc: TreeDoc, sex_guess: Map<str, str>, fs_ids: Map<str, str>) -> str needs { std.sys.Clock } {
+    export_gedcom(doc, sex_guess, fs_ids, gedcom_date_today())
+}

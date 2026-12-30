@@ -1,0 +1,818 @@
+namespace ff.ui
+
+// Review & People screens: Home, Suggested names, Groups (One-at-a-time + List),
+// Leftover faces, Check names, People, Person detail (4 tabs), Possible duplicates, Ignored faces.
+
+pub fn draw_home(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let sub_st = style_subcard(mut v, p)
+    let display_st = style_text(mut v, p.ink, font_display())
+    let title_st = style_text(mut v, p.ink, font_title())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let score_st = style_text(mut v, p.accent, font_score())
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+
+    let total = s.home.album_total_faces
+    let named = s.home.album_named_faces
+    let pct = if total > 0 { ((named.to_f64() / total.to_f64()) * 100.0 + 0.5).to_i64() } else { 0 }
+
+    // Hero progress card
+    v.col("home-hero", ui.Box { w: .Fill, gap: 14.0, style: card_st }) { mut v =>
+        v.row("hh-top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+            v.col("hh-l", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("hh-t", "$pct% of album faces named", display_st)
+                v.text("hh-s", "$named of $total faces named across ${s.home.total_photos} photos · ${s.home.visible_people} people · ${s.home.tree_people} in family tree", body_st)
+            }
+            v.row("hh-acts", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                v.button_styled("hh-go", "Continue naming", pbtn, .Navigate { route: .Groups })
+                v.button_styled("hh-exp", "Export by person", btn, .ExportByPerson)
+            }
+        }
+
+        // KPI stat strip
+        v.grid("hh-stats", ui.Box { w: .Fill, gap: 12.0 }, [
+            ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+            ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+        ]) { mut v =>
+            draw_stat_tile(mut v, sub_st, score_st, muted_st, "hs1", "${s.suggest_view.singles.len()}", "Suggested names", .Navigate { route: .Suggest })
+            draw_stat_tile(mut v, sub_st, score_st, muted_st, "hs2", "${s.clusters.clusters.len()}", "Face groups", .Navigate { route: .Groups })
+            draw_stat_tile(mut v, sub_st, score_st, muted_st, "hs3", "${s.check_rows.len()}", "Names to double-check", .Navigate { route: .Check })
+            draw_stat_tile(mut v, sub_st, score_st, muted_st, "hs4", "${s.inbox_count}", "Photos in Inbox", .Navigate { route: .Imports })
+        }
+    }
+
+    // Featured photo from library
+    if !s.photos.is_empty() {
+        let idx = s.home_sample_idx % s.photos.len()
+        let ph = s.photos[idx].clone()
+        v.row("home-feat", ui.Box { w: .Fill, gap: 18.0, style: card_st, align: .Center }) { mut v =>
+            draw_photo_thumb(mut v, s, p, "hf-img", ph.path.clone(), 240.0, 160.0)
+            v.col("hf-info", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                v.text("hf-k", "From the archive", muted_st)
+                let cap = if ph.caption.is_empty() { ff.core.path_basename(ph.path) } else { ph.caption.clone() }
+                v.text("hf-t", cap, title_st)
+                if !ph.date.is_empty() { v.text("hf-d", ph.date.clone(), muted_st) }
+                v.row("hf-acts", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                    v.button_styled("hf-open", "Open photo", pbtn, .OpenPhoto { path: ph.path.clone() })
+                    v.button_styled("hf-next", "Another photo", btn, .HomeShufflePhoto)
+                }
+            }
+        }
+    }
+
+    // Recent imports summary
+    if !s.home.imports.is_empty() {
+        v.col("home-imps", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+            v.row("hi-hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("hi-t", "Recent imports", title_st)
+                v.button_styled("hi-all", "All imports", btn, .Navigate { route: .Imports })
+            }
+            let lim = std.num.min(s.home.imports.len(), 5u64)
+            for i in 0..lim {
+                let b = s.home.imports[i].clone()
+                v.row("hi-$i", ui.Box { w: .Fill, style: sub_st, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.on_click(.Navigate { route: .ImportBatch { batch: b.batch.clone() } })
+                    v.text("hi-n-$i", b.batch, body_st)
+                    v.text("hi-c-$i", "${b.photos} photos · ${b.named}/${b.faces} faces named", muted_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_stat_tile(
+    mut v: ui.View<Msg>,
+    sub_st: ui.StyleId,
+    score_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    key: str,
+    val: str,
+    label: str,
+    move msg: Msg,
+) {
+    v.col(key.clone(), ui.Box { w: .Fill, gap: 4.0, style: sub_st }) { mut v =>
+        v.on_click(move msg)
+        v.text("$key-v", val, score_st)
+        v.text("$key-l", label, muted_st)
+    }
+}
+
+pub fn draw_suggest(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let sub_st = style_subcard(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+
+    // Source filter pills
+    v.row("sug-filt", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        draw_filter_chip(mut v, p, "sf-all", "All (${s.suggest_view.singles.len()})", s.suggest_source == "all", .SuggestSetSource { source: "all" })
+        draw_filter_chip(mut v, p, "sf-tag", "From tags (${s.suggest_view.tag_count})", s.suggest_source == "tag", .SuggestSetSource { source: "tag" })
+        draw_filter_chip(mut v, p, "sf-only", "Only unnamed (${s.suggest_view.only_count})", s.suggest_source == "only", .SuggestSetSource { source: "only" })
+        draw_filter_chip(mut v, p, "sf-alike", "Looks like (${s.suggest_view.alike_count})", s.suggest_source == "alike", .SuggestSetSource { source: "alike" })
+    }
+
+    // Batch suggestions
+    if !s.suggest_view.batches.is_empty() {
+        v.col("sug-batches", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+            v.text("sb-hdr", "Confirm in batches", title_st)
+            let lim = std.num.min(s.suggest_view.batches.len(), 8u64)
+            for i in 0..lim {
+                let b = s.suggest_view.batches[i].clone()
+                let bfids: Vec<i64> = []
+                for bf in b.faces { bfids.push(bf.face) }
+                v.row("sb-$i", ui.Box { w: .Fill, style: sub_st, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                    v.col("sb-l-$i", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("sb-n-$i", "${b.name} (${b.faces.len()} faces)", body_st)
+                        v.text("sb-s-$i", "Average match ${format_pct(b.avg_sim)}", muted_st)
+                    }
+                    v.button_styled("sb-go-$i", "Accept all ${b.faces.len()}", pbtn, .SuggestAcceptBatch {
+                        name: b.name.clone(), faces: bfids,
+                    })
+                }
+            }
+        }
+    }
+
+    // Individual suggestion cards
+    let items: Vec<ff.ml.SuggestSingle> = []
+    for row in s.suggest_view.singles {
+        if s.suggest_skipped.contains(row.face) { continue }
+        if s.suggest_source != "all" && row.kind != s.suggest_source { continue }
+        items.push(row.clone())
+    }
+
+    if items.is_empty() {
+        draw_empty_state(mut v, p, "sug-empty", "No pending name suggestions", "Name a few faces in Groups or Gallery to unlock more automatic suggestions.")
+        return
+    }
+
+    let lim = std.num.min(items.len(), 30u64)
+    for i in 0..lim {
+        let item = items[i].clone()
+        let sim_txt = if item.sim is .Some(sv) { " · ${format_pct(sv)}" } else { "" }
+        v.row("sug-row-$i", ui.Box { w: .Fill, gap: 14.0, align: .Center, style: card_st }) { mut v =>
+            draw_face_thumb(mut v, s, p, "sug-t-$i", item.face, 72.0, false, item.name.clone())
+            v.col("sug-info-$i", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("sug-nm-$i", item.name.clone(), title_st)
+                v.text("sug-rs-$i", "${item.reason}$sim_txt", muted_st)
+            }
+            v.row("sug-acts-$i", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                v.button_styled("sug-ok-$i", "Yes, ${item.name}", pbtn, .SuggestAcceptSingle { face_id: item.face, name: item.name.clone() })
+                v.button_styled("sug-no-$i", "Not them", btn, .SuggestRejectSingle { face_id: item.face, name: item.name.clone() })
+                v.button_styled("sug-sk-$i", "Skip", btn, .SuggestSkipSingle { face_id: item.face })
+                v.button_styled("sug-ph-$i", "Photo", btn, .OpenPhoto { path: item.photo.clone() })
+            }
+        }
+    }
+}
+
+pub fn draw_groups(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let sub_st = style_subcard(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+    let dbtn = style_btn_danger(mut v, p)
+    let fld = style_field(mut v, p)
+
+    // Filter visible clusters
+    let fs_photos: Set<str> = Set.new()
+    for ph in s.photos {
+        if ph.is_familysearch() { fs_photos.insert(ph.path.clone()) }
+    }
+    let visible: Vec<ff.core.ClusterEntry> = []
+    for c in s.clusters.clusters {
+        if s.groups.skipped_groups.contains(c.id) { continue }
+        let unnamed: u64 = 0
+        let has_album = false
+        for fid in c.faces {
+            if !s.labels.names.contains("$fid") { unnamed += 1 }
+            if fid >= 0 && fid.to_u64() < s.faces.len() {
+                if !fs_photos.contains(s.faces[fid.to_u64()].photo) { has_album = true }
+            }
+        }
+        if unnamed == 0 && !s.groups.show_named { continue }
+        if !has_album && !s.groups.show_fs_only { continue }
+        visible.push(c.clone())
+    }
+
+    // Toolbar
+    v.row("grp-bar", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, gap: 10.0 }) { mut v =>
+        v.row("grp-bl", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.button_styled("grp-mode", if s.groups.one_at_a_time { "Mode: One at a time" } else { "Mode: List" }, btn, .GroupsToggleMode)
+            v.button_styled("grp-flt", if s.groups.filters_open { "Hide filters" } else { "Filters" }, btn, .GroupsToggleFilters)
+            v.text("grp-cnt", "${visible.len()} group(s)", muted_st)
+        }
+        v.button_styled("grp-reg", "Regroup unnamed", btn, .GroupsRegroup)
+    }
+
+    // Collapsible filter drawer
+    if s.groups.filters_open {
+        v.row("grp-fdrawer", ui.Box { w: .Fill, gap: 10.0, align: .Center, style: sub_st }) { mut v =>
+            v.text("gfd-b", "Branch:", muted_st)
+            draw_filter_chip(mut v, p, "gb-mat", "Maternal", s.groups.branch == "maternal", .GroupsSetBranch { branch: "maternal" })
+            draw_filter_chip(mut v, p, "gb-pat", "Paternal", s.groups.branch == "paternal", .GroupsSetBranch { branch: "paternal" })
+            draw_filter_chip(mut v, p, "gb-all", "All", s.groups.branch == "all", .GroupsSetBranch { branch: "all" })
+            draw_filter_chip(mut v, p, "gb-fs", "Include FS-only", s.groups.show_fs_only, .GroupsToggleFsOnly)
+            draw_filter_chip(mut v, p, "gb-nm", "Show named", s.groups.show_named, .GroupsToggleShowNamed)
+        }
+    }
+
+    if visible.is_empty() {
+        draw_empty_state(mut v, p, "grp-empty", "All visible face groups are handled", "Try Regroup unnamed, switch branch filters, or check Leftover faces.")
+        return
+    }
+
+    if s.groups.one_at_a_time {
+        let idx = std.num.min(s.groups.cursor, visible.len() - 1)
+        let grp = visible[idx].clone()
+        let matches = ff.ml.top_person_matches_for_group(s.emb.clone(), grp.faces.view_of(), s.protos.clone(), 5)
+
+        v.row("grp-split", ui.Box { w: .Fill, gap: 18.0, align: .Start }) { mut v =>
+            // Left: face contact sheet
+            v.col("grp-sheet", ui.Box { w: .Fill, gap: 12.0, style: card_st }) { mut v =>
+                v.row("gs-hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("gs-t", "Group ${idx + 1} of ${visible.len()} · ${grp.faces.len()} faces", title_st)
+                    v.row("gs-step", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                        v.button_styled("gs-prev", "← Prev", btn, .GroupsStep { delta: -1 })
+                        v.button_styled("gs-next", "Next →", btn, .GroupsStep { delta: 1 })
+                    }
+                }
+                v.text("gs-hint", "Click faces to select for Split / Bulk actions, or click Photo to inspect context.", muted_st)
+                v.grid("gs-grid", ui.Box { w: .Fill, gap: 10.0 }, [
+                    ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+                    ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+                ]) { mut v =>
+                    let lim = std.num.min(grp.faces.len(), 24u64)
+                    for i in 0..lim {
+                        let fid = grp.faces[i]
+                        let is_sel = s.selected_faces.contains(fid)
+                        let photo_p = if fid >= 0 && fid.to_u64() < s.faces.len() { s.faces[fid.to_u64()].photo.clone() } else { "" }
+                        v.col("gf-$fid", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                            v.col("gfc-$fid", ui.Box { w: .Hug }) { mut v =>
+                                v.on_click(.ToggleSelectFace { face_id: fid })
+                                draw_face_thumb(mut v, s, p, "gft-$fid", fid, 108.0, is_sel, "")
+                            }
+                            if !photo_p.is_empty() {
+                                v.button_styled("gfp-$fid", "Photo", btn, .OpenPhoto { path: photo_p })
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right: "Who is this?" naming panel
+            v.col("grp-who", ui.Box { w: .Fixed { pt: 320.0 }, gap: 12.0, style: card_st }) { mut v =>
+                v.text("gw-t", "Who is this?", title_st)
+                if !matches.is_empty() {
+                    let best = matches[0].clone()
+                    v.col("gw-best", ui.Box { w: .Fill, gap: 8.0, style: sub_st }) { mut v =>
+                        v.text("gwb-k", "Best match · ${format_pct(best.score)}", muted_st)
+                        v.text("gwb-n", best.name.clone(), title_st)
+                        v.button_box("gwb-ok", "Name as ${best.name}", .Fill, .Hug, pbtn, .GroupsNameCluster {
+                            cluster_id: grp.id, name: best.name.clone(),
+                        })
+                    }
+                }
+
+                v.field("gw-inp", "Type or choose person name…", s.groups.name_draft.clone(), ui.FieldSpec {
+                    w: .Fill, h: .Fixed { pt: 36.0 }, style: fld,
+                }) { move t => .GroupsSetNameDraft { text: move t } }
+                v.button_box("gw-save", "Name group", .Fill, .Hug, pbtn, .GroupsNameCluster {
+                    cluster_id: grp.id, name: s.groups.name_draft.clone(),
+                })
+
+                if matches.len() > 1 {
+                    v.text("gw-also", "Also looks like", muted_st)
+                    for i in 1..matches.len() {
+                        let m = matches[i].clone()
+                        v.button_box("gwa-$i", "${m.name} (${format_pct(m.score)})", .Fill, .Hug, btn, .GroupsNameCluster {
+                            cluster_id: grp.id, name: m.name.clone(),
+                        })
+                    }
+                }
+
+                if !grp.hints.is_empty() {
+                    v.text("gw-cap", "In captions", muted_st)
+                    let hlim = std.num.min(grp.hints.len(), 4u64)
+                    for i in 0..hlim {
+                        let h = grp.hints[i].name.clone()
+                        v.button_box("gwh-$i", h.clone(), .Fill, .Hug, btn, .GroupsNameCluster {
+                            cluster_id: grp.id, name: h,
+                        })
+                    }
+                }
+
+                v.row("gw-skip-row", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    v.button_box("gw-skip", "Skip", .Fill, .Hug, btn, .GroupsSkipCluster { cluster_id: grp.id })
+                    v.button_box("gw-ign", "Ignore", .Fill, .Hug, dbtn, .GroupsIgnoreCluster { cluster_id: grp.id })
+                }
+            }
+        }
+    } else {
+        // List mode
+        let lim = std.num.min(visible.len(), 20u64)
+        for i in 0..lim {
+            let grp = visible[i].clone()
+            let matches = ff.ml.top_person_matches_for_group(s.emb, grp.faces.view_of(), s.protos, 1)
+            v.row("gl-$i", ui.Box { w: .Fill, gap: 14.0, align: .Center, style: card_st }) { mut v =>
+                if !grp.faces.is_empty() {
+                    draw_face_thumb(mut v, s, p, "glt-$i", grp.faces[0], 68.0, false, "")
+                }
+                v.col("gli-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text("gln-$i", "Group #${grp.id} · ${grp.faces.len()} faces", title_st)
+                    if !matches.is_empty() {
+                        v.text("glm-$i", "Best match: ${matches[0].name} (${format_pct(matches[0].score)})", body_st)
+                    } else {
+                        v.text("glm-$i", "No strong prototype match yet", muted_st)
+                    }
+                }
+                v.row("gla-$i", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                    if !matches.is_empty() {
+                        v.button_styled("glok-$i", "Name ${matches[0].name}", pbtn, .GroupsNameCluster {
+                            cluster_id: grp.id, name: matches[0].name.clone(),
+                        })
+                    }
+                    v.button_styled("glign-$i", "Ignore", dbtn, .GroupsIgnoreCluster { cluster_id: grp.id })
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_leftovers(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+    let fld = style_field(mut v, p)
+
+    let grouped: Set<i64> = Set.new()
+    for c in s.clusters.clusters { for fid in c.faces { grouped.insert(fid) } }
+
+    let rows: Vec<ff.core.FaceRecord> = []
+    let strong_n: u64 = 0
+    for f in s.faces {
+        if s.labels.names.contains("${f.id}") || grouped.contains(f.id) || !s.scope.allows_face(f) { continue }
+        rows.push(f.clone())
+        let tops = ff.ml.top_person_matches_for_face(s.emb, f.id, s.protos, 1, 0.50)
+        if !tops.is_empty() { strong_n += 1 }
+    }
+
+    v.row("lo-hdr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.text("lo-cnt", "${rows.len()} ungrouped unnamed face(s)", muted_st)
+        if strong_n > 0 {
+            v.button_styled("lo-acc", "Accept $strong_n strong matches (≥ 50%)", pbtn, .LeftoversAcceptStrong)
+        }
+    }
+
+    if rows.is_empty() {
+        draw_empty_state(mut v, p, "lo-empty", "No leftover faces", "Every visible ungrouped face has already been named or ignored.")
+        return
+    }
+
+    let lim = std.num.min(rows.len(), s.leftovers_limit)
+    for i in 0..lim {
+        let f = rows[i].clone()
+        let fid = f.id
+        let tops = ff.ml.top_person_matches_for_face(s.emb, fid, s.protos, 2, 0.30)
+        let draft = s.leftover_drafts.get_cloned(fid) ?? ""
+        v.row("lo-$fid", ui.Box { w: .Fill, gap: 12.0, align: .Center, style: card_st }) { mut v =>
+            draw_face_thumb(mut v, s, p, "lot-$fid", fid, 64.0, s.selected_faces.contains(fid), "")
+            v.col("loi-$fid", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                v.text("lop-$fid", ff.core.path_basename(f.photo), body_st)
+                if !tops.is_empty() {
+                    v.row("lom-$fid", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        for ti in 0..tops.len() {
+                            let tm = tops[ti].clone()
+                            v.button_styled("lom-$fid-$ti", "${tm.name} (${format_pct(tm.score)})", btn, .LeftoverNameFace {
+                                face_id: fid, name: tm.name.clone(),
+                            })
+                        }
+                    }
+                }
+            }
+            v.field("lof-$fid", "Name…", draft.clone(), ui.FieldSpec {
+                w: .Fixed { pt: 160.0 }, h: .Fixed { pt: 34.0 }, style: fld,
+            }) { move t => .LeftoverSetDraft { face_id: fid, text: move t } }
+            v.button_styled("los-$fid", "Save", pbtn, .LeftoverNameFace { face_id: fid, name: draft })
+            v.button_styled("loig-$fid", "Ignore", btn, .LeftoverIgnoreFace { face_id: fid })
+            v.button_styled("lovw-$fid", "Photo", btn, .OpenPhoto { path: f.photo.clone() })
+        }
+    }
+    if rows.len() > lim {
+        v.button_styled("lo-more", "Show more (${rows.len() - lim} left)", btn, .LeftoversShowMore)
+    }
+}
+
+pub fn draw_check(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+    let dbtn = style_btn_danger(mut v, p)
+
+    if s.check_rows.is_empty() {
+        draw_empty_state(mut v, p, "chk-empty", "No suspicious names detected", "Every named face is consistent with its person prototype.")
+        return
+    }
+
+    let lim = std.num.min(s.check_rows.len(), 30u64)
+    for i in 0..lim {
+        let r = s.check_rows[i].clone()
+        let fit_txt = if r.fit is .Some(fv) { format_pct(fv) } else { "—" }
+        v.row("chk-$i", ui.Box { w: .Fill, gap: 14.0, align: .Center, style: card_st }) { mut v =>
+            draw_face_thumb(mut v, s, p, "chkt-$i", r.face, 68.0, false, r.name.clone())
+            v.col("chki-$i", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("chkn-$i", "Named ${r.name} ($fit_txt) — looks closer to ${r.other_name} (${format_pct(r.other)})", title_st)
+                v.text("chkp-$i", "${r.reason} · ${ff.core.path_basename(r.photo)}", muted_st)
+            }
+            v.row("chka-$i", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                v.button_styled("chk-ok-$i", "Looks right", btn, .CheckMarkOk { face_id: r.face, name: r.name.clone() })
+                if !r.other_name.is_empty() {
+                    v.button_styled("chk-ch-$i", "Change to ${r.other_name}", pbtn, .CheckChangeName { face_id: r.face, new_name: r.other_name.clone() })
+                }
+                v.button_styled("chk-rm-$i", "Remove", dbtn, .CheckRemoveName { face_id: r.face })
+                v.button_styled("chk-vw-$i", "Photo", btn, .OpenPhoto { path: r.photo.clone() })
+            }
+        }
+    }
+}
+
+pub fn draw_people(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let sub_st = style_subcard(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let btn = style_btn(mut v, p)
+    let fld = style_field(mut v, p)
+
+    // Build person -> photos and face counts
+    let person_photos: Map<str, Vec<str>> = Map.new()
+    let face_counts: Map<str, u64> = Map.new()
+    for n in s.tree.people.keys_view() {
+        if !s.hidden.contains(n) { person_photos.insert(n.clone(), []) }
+    }
+    for n in s.identities.entries.keys_view() {
+        if !s.hidden.contains(n) && !person_photos.contains(n) { person_photos.insert(n.clone(), []) }
+    }
+    for f in s.faces {
+        if s.labels.names.get_view("${f.id}") is .Some(nv) {
+            let nm = nv.to_owned()
+            if nm.is_empty() || nm == "_ignore" || s.hidden.contains(nm) { continue }
+            let lst = person_photos.get_cloned(nm) ?? []
+            lst.push(f.photo.clone())
+            person_photos.insert(nm.clone(), move lst)
+            let next_fc = (face_counts.get_cloned(nm) ?? 0) + 1
+            face_counts.insert(move nm, next_fc)
+        }
+    }
+    let counts = ff.core.photo_counts(person_photos, s.photos.view_of())
+    let rels_opt = (try ff.core.relations(s.tree.clone(), s.people_filters.root, s.people_filters.include_partners)).ok()
+    let q = ff.core.fold_text(s.people_filters.search.trim())
+
+    let list: Vec<(str, ff.core.PersonPhotoCounts)> = []
+    for nm in counts.keys_view() {
+        if counts.get_cloned(nm) is .Some(c) {
+            if !q.is_empty() && !ff.core.fold_text(nm).contains(q) { continue }
+            if s.people_filters.has_photos_only && c.total == 0 { continue }
+            if s.people_filters.source == "hide-familysearch-only" && c.album == 0 && c.familysearch > 0 { continue }
+            if s.people_filters.source == "album" && c.album == 0 { continue }
+            if s.people_filters.source == "familysearch" && c.familysearch == 0 { continue }
+            list.push((nm.clone(), move c))
+        }
+    }
+
+    if s.people_filters.sort == "photos" {
+        list.sort_by { a, b =>
+            if a.1.total > b.1.total { .Less } else if a.1.total < b.1.total { .Greater } else if a.0 < b.0 { .Less } else { .Greater }
+        }
+    } else if s.people_filters.sort == "distance" {
+        let dists = if rels_opt is .Some(rr) { rr.distances } else { Map.new() }
+        list.sort_by { a, b =>
+            let da = dists.get_cloned(a.0) ?? 999
+            let db = dists.get_cloned(b.0) ?? 999
+            if da < db { .Less } else if da > db { .Greater } else if a.0 < b.0 { .Less } else { .Greater }
+        }
+    } else {
+        list.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    }
+
+    // Search & sort toolbar
+    v.row("ppl-bar", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        v.field("ppl-q", "Filter people by name…", s.people_filters.search.clone(), ui.FieldSpec {
+            w: .Fixed { pt: 260.0 }, h: .Fixed { pt: 36.0 }, style: fld,
+        }) { move t => .PeopleSetSearch { text: move t } }
+        draw_filter_chip(mut v, p, "ps-nm", "A–Z", s.people_filters.sort == "name", .PeopleSetSort { sort: "name" })
+        draw_filter_chip(mut v, p, "ps-ph", "Most photos", s.people_filters.sort == "photos", .PeopleSetSort { sort: "photos" })
+        draw_filter_chip(mut v, p, "ps-rl", "Closest family", s.people_filters.sort == "distance", .PeopleSetSort { sort: "distance" })
+        draw_filter_chip(mut v, p, "ps-hp", "With photos", s.people_filters.has_photos_only, .PeopleToggleHasPhotos)
+        v.button_styled("ps-flt", if s.people_filters.filters_open { "Hide source" } else { "Source" }, btn, .PeopleToggleFilters)
+        v.spacer("ps-sp", .Fill, .Hug)
+        v.text("ps-cnt", "${list.len()} people", muted_st)
+    }
+
+    if s.people_filters.filters_open {
+        v.row("ppl-src", ui.Box { w: .Fill, gap: 8.0, style: sub_st, align: .Center }) { mut v =>
+            draw_filter_chip(mut v, p, "psr-hfs", "Hide FS-only", s.people_filters.source == "hide-familysearch-only", .PeopleSetSource { source: "hide-familysearch-only" })
+            draw_filter_chip(mut v, p, "psr-all", "All sources", s.people_filters.source == "all", .PeopleSetSource { source: "all" })
+            draw_filter_chip(mut v, p, "psr-alb", "Album only", s.people_filters.source == "album", .PeopleSetSource { source: "album" })
+            draw_filter_chip(mut v, p, "psr-fs", "FamilySearch only", s.people_filters.source == "familysearch", .PeopleSetSource { source: "familysearch" })
+            v.button_styled("psr-clr", "Reset", btn, .PeopleClearFilters)
+        }
+    }
+
+    if list.is_empty() {
+        draw_empty_state(mut v, p, "ppl-empty", "No people match your filters", "Clear the search box or switch the source filter.")
+        return
+    }
+
+    let lim = std.num.min(list.len(), s.people_filters.limit)
+    v.grid("ppl-grid", ui.Box { w: .Fill, gap: 12.0 }, [
+        ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+    ]) { mut v =>
+        for i in 0..lim {
+            let item = list[i].clone()
+            let nm = item.0
+            let cnt = item.1
+            let rep = s.person_rep_face.get_cloned(nm) ?? -1
+            let fc = face_counts.get_cloned(nm) ?? 0
+            let dist_opt: Option<u64> = if rels_opt is .Some(rr) { rr.distances.get_cloned(nm) } else { .None }
+            let rel_lbl = match dist_opt {
+                .Some(0) => "Focus",
+                .Some(1) => "1 step away",
+                .Some(d) => "$d steps away",
+                .None => "",
+            }
+            v.row("pc-$i", ui.Box { w: .Fill, gap: 12.0, align: .Center, style: card_st }) { mut v =>
+                v.on_click(.Navigate { route: .PersonDetail { name: nm.clone() } })
+                draw_face_thumb(mut v, s, p, "pct-$i", rep, 56.0, false, nm.clone())
+                v.col("pci-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text("pcn-$i", nm, title_st)
+                    let sub = if rel_lbl.is_empty() { "${cnt.total} photos · $fc faces" } else { "$rel_lbl · ${cnt.total} photos" }
+                    v.text("pcs-$i", sub, muted_st)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_person_detail(s: AppState, p: Palette, name: str, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let sub_st = style_subcard(mut v, p)
+    let display_st = style_text(mut v, p.ink, font_display())
+    let title_st = style_text(mut v, p.ink, font_title())
+    let body_st = style_text(mut v, p.ink, font_body())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let warn_st = style_text(mut v, p.warn_text, font_label())
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+    let fld = style_field(mut v, p)
+
+    let rep = s.person_rep_face.get_cloned(name) ?? -1
+    let person_faces: Vec<ff.core.FaceRecord> = []
+    let person_photo_set: Set<str> = Set.new()
+    for f in s.faces {
+        if (s.labels.names.get_cloned("${f.id}") ?? "") == name {
+            person_faces.push(f.clone())
+            person_photo_set.insert(f.photo.clone())
+        }
+    }
+    let lifespan = if s.tree.people.get_view(name) is .Some(tp) {
+        if !tp.born.is_empty() || !tp.died.is_empty() { "${tp.born} – ${tp.died}" } else { "" }
+    } else { "" }
+
+    // Hero card
+    v.row("pd-hero", ui.Box { w: .Fill, gap: 18.0, align: .Center, style: card_st }) { mut v =>
+        draw_face_thumb(mut v, s, p, "pd-av", rep, 88.0, false, name.clone())
+        v.col("pd-hl", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.text("pd-nm", name.clone(), display_st)
+            let meta = if lifespan.is_empty() { "${person_photo_set.len()} photos · ${person_faces.len()} faces" } else { "$lifespan · ${person_photo_set.len()} photos · ${person_faces.len()} faces" }
+            v.text("pd-mt", meta, muted_st)
+            v.row("pd-ren", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.field("pd-rf", "Rename person…", s.person_rename_draft.clone(), ui.FieldSpec {
+                    w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 34.0 }, style: fld,
+                }) { move t => .PersonSetRenameDraft { text: move t } }
+                v.button_styled("pd-rbtn", "Rename", btn, .PersonRenameSubmit { old_name: name.clone() })
+                v.button_styled("pd-port", "Portraits", btn, .Navigate { route: .PersonPortraits { name: name.clone() } })
+                v.button_styled("pd-tree", "Show in tree", btn, .TreeFocusBranch { name: name.clone() })
+            }
+        }
+    }
+
+    // Close family strip
+    let parents: Vec<str> = []
+    let partners: Vec<str> = []
+    let children: Vec<str> = []
+    for e in s.tree.parents {
+        if e.1 == name { parents.push(e.0.clone()) }
+        if e.0 == name { children.push(e.1.clone()) }
+    }
+    for e in s.tree.partners {
+        if e.0 == name { partners.push(e.1.clone()) }
+        if e.1 == name { partners.push(e.0.clone()) }
+    }
+    if !parents.is_empty() || !partners.is_empty() || !children.is_empty() {
+        v.row("pd-fam", ui.Box { w: .Fill, gap: 8.0, align: .Center, style: sub_st }) { mut v =>
+            v.text("pdf-h", "Close family:", muted_st)
+            for i in 0..parents.len() {
+                let n = parents[i].clone()
+                v.button_styled("pdf-p-$i", "Parent: $n", btn, .Navigate { route: .PersonDetail { name: n } })
+            }
+            for i in 0..partners.len() {
+                let n = partners[i].clone()
+                v.button_styled("pdf-pt-$i", "Partner: $n", btn, .Navigate { route: .PersonDetail { name: n } })
+            }
+            for i in 0..children.len() {
+                let n = children[i].clone()
+                v.button_styled("pdf-c-$i", "Child: $n", btn, .Navigate { route: .PersonDetail { name: n } })
+            }
+        }
+    }
+
+    // 4 Person sub-tabs
+    v.row("pd-tabs", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        draw_filter_chip(mut v, p, "pdt-ph", "Photos (${person_photo_set.len()})", s.person_tab == .Photos, .PersonSetTab { tab: .Photos })
+        draw_filter_chip(mut v, p, "pdt-fc", "Faces (${person_faces.len()})", s.person_tab == .Faces, .PersonSetTab { tab: .Faces })
+        draw_filter_chip(mut v, p, "pdt-fm", "Find more", s.person_tab == .FindMore, .PersonSetTab { tab: .FindMore })
+        draw_filter_chip(mut v, p, "pdt-rc", "Records", s.person_tab == .Records, .PersonSetTab { tab: .Records })
+    }
+
+    match s.person_tab {
+        .Photos => {
+            if person_photo_set.is_empty() {
+                draw_empty_state(mut v, p, "pd-noph", "No photos yet", "Name a face for $name to see photos here.")
+            } else {
+                let ppaths: Vec<str> = []
+                for pp in person_photo_set.items_view() { ppaths.push(pp.clone()) }
+                ppaths.sort()
+                v.grid("pd-phg", ui.Box { w: .Fill, gap: 12.0 }, [
+                    ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+                ]) { mut v =>
+                    let lim = std.num.min(ppaths.len(), 36u64)
+                    for i in 0..lim {
+                        let pp = ppaths[i].clone()
+                        v.col("pdph-$i", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                            v.on_click(.OpenPhoto { path: pp.clone() })
+                            draw_photo_thumb(mut v, s, p, "pdpht-$i", pp.clone(), 240.0, 156.0)
+                            v.text("pdphn-$i", ff.core.path_basename(pp), muted_st)
+                        }
+                    }
+                }
+            }
+        },
+        .Faces => {
+            let conflicts = ff.ml.same_photo_conflicts(name, s.photos.view_of(), s.faces.view_of(), s.labels.clone())
+            if !conflicts.is_empty() {
+                v.col("pd-conf", ui.Box { w: .Fill, gap: 6.0, style: sub_st }) { mut v =>
+                    v.text("pdc-t", "Warning: $name appears more than once in ${conflicts.len()} photo(s).", warn_st)
+                    for i in 0..conflicts.len() {
+                        let c = conflicts[i].clone()
+                        v.button_styled("pdc-b-$i", "Inspect ${ff.core.path_basename(c.photo)} (${c.faces.len()} faces)", btn, .OpenPhoto { path: c.photo })
+                    }
+                }
+            }
+            v.grid("pd-fg", ui.Box { w: .Fill, gap: 10.0 }, [
+                ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+                ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+            ]) { mut v =>
+                let lim = std.num.min(person_faces.len(), 40u64)
+                for i in 0..lim {
+                    let f = person_faces[i].clone()
+                    v.col("pdfc-$i", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                        v.col("pdfct-$i", ui.Box { w: .Hug }) { mut v =>
+                            v.on_click(.ToggleSelectFace { face_id: f.id })
+                            draw_face_thumb(mut v, s, p, "pdfci-$i", f.id, 96.0, s.selected_faces.contains(f.id), name.clone())
+                        }
+                        v.button_styled("pdfcp-$i", "Photo", btn, .OpenPhoto { path: f.photo })
+                    }
+                }
+            }
+        },
+        .FindMore => {
+            v.row("pdfm-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                draw_filter_chip(mut v, p, "pms-alb", "Album", s.person_matches_source == "album", .PersonMatchSetSource { source: "album" })
+                draw_filter_chip(mut v, p, "pms-all", "All sources", s.person_matches_source == "all", .PersonMatchSetSource { source: "all" })
+                draw_filter_chip(mut v, p, "pmm-35", "≥ 35%", s.person_matches_min < 0.38, .PersonMatchSetMin { min: 0.35 })
+                draw_filter_chip(mut v, p, "pmm-40", "≥ 40%", s.person_matches_min >= 0.38 && s.person_matches_min < 0.48, .PersonMatchSetMin { min: 0.40 })
+                draw_filter_chip(mut v, p, "pmm-50", "≥ 50%", s.person_matches_min >= 0.48, .PersonMatchSetMin { min: 0.50 })
+                v.spacer("pm-sp", .Fill, .Hug)
+                v.button_styled("pm-sim", "Open Face similarity", pbtn, .Navigate { route: .FaceSimilarity })
+            }
+            let ranked_all = (try ff.ml.rank_person_matches(
+                name, s.person_matches_source, s.person_matches_min,
+                s.photos.view_of(), s.faces.view_of(), s.emb.clone(), s.labels.clone(),
+                s.scope.clone(), Set.new(), Set.new(),
+            )).ok() ?? []
+            if ranked_all.is_empty() {
+                draw_empty_state(mut v, p, "pm-empty", "No likely unnamed matches", "Lower the threshold or switch to All sources.")
+            } else {
+                let lim = std.num.min(ranked_all.len(), s.person_matches_limit)
+                for i in 0..lim {
+                    let m = ranked_all[i].clone()
+                    v.row("pm-$i", ui.Box { w: .Fill, gap: 12.0, align: .Center, style: card_st }) { mut v =>
+                        draw_face_thumb(mut v, s, p, "pmt-$i", m.face, 64.0, false, name.clone())
+                        v.col("pmi-$i", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("pms-$i", "${format_pct(m.score)} similarity", title_st)
+                            v.text("pmp-$i", ff.core.path_basename(m.photo), muted_st)
+                        }
+                        v.button_styled("pma-$i", "Add as $name", pbtn, .PersonMatchAccept { face_id: m.face, name: name.clone() })
+                        v.button_styled("pmv-$i", "Photo", btn, .OpenPhoto { path: m.photo })
+                    }
+                }
+                if ranked_all.len() > lim {
+                    v.button_styled("pm-more", "Show more (${ranked_all.len()} total)", btn, .PersonMatchShowMore)
+                }
+            }
+        },
+        .Records => {
+            v.col("pd-rec", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+                v.text("pdr-h", "Linked records & identity", title_st)
+                if s.identities.entries.get_view(name) is .Some(id) {
+                    v.text("pdr-fs", "FamilySearch ID: ${if id.familysearch_id.is_empty() { "Not linked" } else { id.familysearch_id.clone() }}", body_st)
+                    v.text("pdr-al", "Aliases: ${if id.aliases.is_empty() { "None" } else { std.text.join(id.aliases.clone(), ", ") }}", body_st)
+                    if !id.fs_lifespan.is_empty() { v.text("pdr-ls", "Lifespan: ${id.fs_lifespan}", muted_st) }
+                    if !id.fs_source_url.is_empty() { v.text("pdr-url", "Source: ${id.fs_source_url}", muted_st) }
+                } else {
+                    v.text("pdr-none", "No FamilySearch record linked yet. Edit this person in Family tree to add a FamilySearch ID.", muted_st)
+                }
+            }
+        },
+    }
+}
+
+pub fn draw_duplicates(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let title_st = style_text(mut v, p.ink, font_title())
+    let muted_st = style_text(mut v, p.muted, font_meta())
+    let pbtn = style_btn_primary(mut v, p)
+    let btn = style_btn(mut v, p)
+
+    if s.duplicates.is_empty() {
+        draw_empty_state(mut v, p, "dup-empty", "No possible duplicates found", "All people in this library have distinct names and face prototypes.")
+        return
+    }
+
+    for i in 0..s.duplicates.len() {
+        let d = s.duplicates[i].clone()
+        let rep_a = s.person_rep_face.get_cloned(d.a) ?? -1
+        let rep_b = s.person_rep_face.get_cloned(d.b) ?? -1
+        v.row("dup-$i", ui.Box { w: .Fill, gap: 14.0, align: .Center, style: card_st }) { mut v =>
+            draw_face_thumb(mut v, s, p, "dupa-$i", rep_a, 56.0, false, d.a.clone())
+            draw_face_thumb(mut v, s, p, "dupb-$i", rep_b, 56.0, false, d.b.clone())
+            let reason_txt = std.text.join(d.reasons.clone(), " · ")
+            let sim_txt = if d.sim is .Some(sv) { " · Face match ${format_pct(sv)}" } else { "" }
+            v.col("dupi-$i", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.text("dupn-$i", "${d.a}  ↔  ${d.b}", title_st)
+                v.text("dupr-$i", "$reason_txt$sim_txt", muted_st)
+            }
+            v.button_styled("dupka-$i", "Keep ${d.a}", pbtn, .MergeDuplicate { keep: d.a.clone(), drop: d.b.clone() })
+            v.button_styled("dupkb-$i", "Keep ${d.b}", btn, .MergeDuplicate { keep: d.b.clone(), drop: d.a.clone() })
+        }
+    }
+}
+
+pub fn draw_ignored(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = style_card(mut v, p)
+    let btn = style_btn(mut v, p)
+    let ignored: Vec<ff.core.FaceRecord> = []
+    for f in s.faces {
+        if (s.labels.names.get_cloned("${f.id}") ?? "") == "_ignore" {
+            ignored.push(f.clone())
+        }
+    }
+    if ignored.is_empty() {
+        draw_empty_state(mut v, p, "ign-empty", "No ignored faces", "Faces you ignore during review appear here so you can restore them anytime.")
+        return
+    }
+    v.grid("ign-grid", ui.Box { w: .Fill, gap: 12.0 }, [
+        ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+        ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 },
+    ]) { mut v =>
+        let lim = std.num.min(ignored.len(), 48u64)
+        for i in 0..lim {
+            let f = ignored[i].clone()
+            v.col("ig-$i", ui.Box { w: .Fill, gap: 6.0, align: .Center, style: card_st }) { mut v =>
+                draw_face_thumb(mut v, s, p, "igt-$i", f.id, 88.0, false, "")
+                v.row("iga-$i", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    v.button_styled("igr-$i", "Restore", btn, .CheckRemoveName { face_id: f.id })
+                    v.button_styled("igp-$i", "Photo", btn, .OpenPhoto { path: f.photo })
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_filter_chip(mut v: ui.View<Msg>, p: Palette, key: str, label: str, active: bool, move msg: Msg) {
+    let st = style_chip(mut v, p, active)
+    v.button_styled(key, label, st, move msg)
+}

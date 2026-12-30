@@ -1,0 +1,1520 @@
+namespace ff.ui
+
+// Complete reactive state, navigation routes, GPU texture request queue, and update reducer
+// covering all 5 sections, 14 screens, Photo Viewer, Command Palette, Selection Bar, Undo/Redo,
+// Tree Nearby-Branch Expansion, Face Similarity, and FamilySearch Upload/Memory Tags.
+
+@derive(std.Eq, std.Show)
+pub enum Section {
+    People
+    Review
+    Photos
+    Family
+    Library
+}
+
+@derive(std.Eq, std.Show)
+pub enum Route {
+    Home
+    Suggest
+    Groups
+    Leftovers
+    Check
+    People
+    PersonDetail { name: str }
+    PossibleDuplicates
+    IgnoredFaces
+    Portraits
+    PersonPortraits { name: str }
+    FaceSimilarity
+    Gallery
+    Timeline
+    Map
+    FamilyTree
+    Imports
+    ImportBatch { batch: str }
+    History
+}
+
+pub fn route_section(r: Route) -> Section {
+    match r {
+        .People | .PersonDetail { .. } | .PossibleDuplicates | .IgnoredFaces
+        | .Portraits | .PersonPortraits { .. } | .FaceSimilarity => .People,
+        .Suggest | .Groups | .Leftovers | .Check => .Review,
+        .Gallery | .Timeline | .Map => .Photos,
+        .FamilyTree => .Family,
+        .Home | .Imports | .ImportBatch { .. } | .History => .Library,
+    }
+}
+
+pub fn route_title(r: Route) -> str {
+    match r {
+        .Home => "Home",
+        .Suggest => "Suggested names",
+        .Groups => "Groups",
+        .Leftovers => "Leftover faces",
+        .Check => "Check names",
+        .People => "People",
+        .PersonDetail { name } => name.clone(),
+        .PossibleDuplicates => "Possible duplicates",
+        .IgnoredFaces => "Ignored faces",
+        .Portraits => "Portraits",
+        .PersonPortraits { name } => "$name — Portraits",
+        .FaceSimilarity => "Face similarity",
+        .Gallery => "Gallery",
+        .Timeline => "Timeline",
+        .Map => "Map",
+        .FamilyTree => "Family tree",
+        .Imports => "Imports",
+        .ImportBatch { batch } => "Import $batch",
+        .History => "History",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum PersonTab {
+    Photos
+    Faces
+    FindMore
+    Records
+}
+
+pub struct ViewerState {
+    pub open: bool = false
+    pub photo_path: str = ""
+    pub caption_draft: str = ""
+    pub date_draft: str = ""
+    pub naming_face_id: Option<i64> = .None
+    pub face_name_draft: str = ""
+    pub fs_panel_open: bool = false
+    pub status_note: str = ""
+}
+
+pub struct TreeViewState {
+    pub branch_root: str = ""
+    pub selected: str = ""
+    pub show_all: bool = false
+    pub expanded_up: Map<str, u64> = Map.new()
+    pub expanded_down: Map<str, u64> = Map.new()
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    pub zoom: f32 = 1.0
+    pub tray_filter: str = ""
+    pub new_person_draft: str = ""
+    pub born_draft: str = ""
+    pub died_draft: str = ""
+    pub sex_draft: str = ""
+    pub fsid_draft: str = ""
+    pub rel_target_draft: str = ""
+}
+
+pub struct FaceSimState {
+    pub reference: str = ""
+    pub candidate: str = ""
+    pub age_start: i64 = 0
+    pub window_span: i64 = 10   // 1, 3, 5, 10, 20, 40, or 121 (All ages)
+    pub ref_mode: str = "all"   // "all" | "same" | "custom"
+    pub ref_min: i64 = 0
+    pub ref_max: i64 = 120
+    pub source: str = "album"
+    pub quality: str = "clear"
+    pub min_faces: u64 = 1
+    pub min_score_pct: i64 = 0
+    pub include_hidden: bool = false
+    pub limit: u64 = 12
+    pub filters_open: bool = false
+    pub result: Option<ff.ml.FaceSimilarityResult> = .None
+    pub error: str = ""
+}
+
+pub struct GroupsFilterState {
+    pub sort: str = "match"     // "match" | "photos" | "faces"
+    pub min_score: f64 = 0.0
+    pub branch: str = "maternal"
+    pub show_fs_only: bool = false
+    pub show_named: bool = false
+    pub one_at_a_time: bool = true
+    pub filters_open: bool = false
+    pub cursor: u64 = 0
+    pub page: u64 = 0
+    pub name_draft: str = ""
+    pub skipped_groups: Set<i64> = Set.new()
+}
+
+pub struct PeopleFilterState {
+    pub search: str = ""
+    pub sort: str = "name"      // "name" | "photos" | "distance"
+    pub source: str = "hide-familysearch-only"
+    pub has_photos_only: bool = true
+    pub root: str = ""
+    pub max_distance: i64 = -1  // -1 = any, 0..6 = max hops, -2 = linked only
+    pub include_partners: bool = true
+    pub filters_open: bool = false
+    pub limit: u64 = 120
+}
+
+pub struct GalleryViewState {
+    pub selected_people: Vec<str> = []
+    pub person_input: str = ""
+    pub mode: str = "and"
+    pub source: str = "all"
+    pub page: u64 = 0
+}
+
+pub struct TimelineViewState {
+    pub person_filter: str = ""
+    pub selected_decade: Option<i64> = .None
+    pub show_undated: bool = false
+    pub inline_year_draft: str = ""
+    pub inline_born_draft: str = ""
+}
+
+pub struct MapViewState {
+    pub people_mode: bool = true
+    pub selected_person: str = ""
+    pub zoom: f32 = 1.0
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+}
+
+pub struct AppState {
+    pub cfg: ff.core.AppConfig
+    pub dark_mode: bool = false
+    pub route: Route = .Home
+    pub last_people_route: Route = .People
+    pub last_review_route: Route = .Groups
+    pub last_photos_route: Route = .Gallery
+    pub last_library_route: Route = .Home
+
+    // Loaded library state
+    pub photos: Vec<ff.core.PhotoRecord> = []
+    pub faces: Vec<ff.core.FaceRecord> = []
+    pub emb: ff.core.Float32Matrix = ff.core.Float32Matrix.empty(512)
+    pub attrs: Map<str, ff.core.FaceAttr> = Map.new()
+    pub labels: ff.core.LabelsDoc = ff.core.LabelsDoc {}
+    pub tree: ff.core.TreeDoc = ff.core.TreeDoc {}
+    pub identities: ff.core.PeopleDoc = ff.core.PeopleDoc {}
+    pub clusters: ff.core.ClustersDoc = ff.core.ClustersDoc {}
+    pub history: Vec<ff.core.HistoryEntry> = []
+    pub removed_photos: Vec<ff.core.RemovedPhotoRecord> = []
+    pub map_doc: ff.core.MapDoc = ff.core.MapDoc {}
+    pub inbox_count: u64 = 0
+
+    // Derived views
+    pub hidden: Set<str> = Set.new()
+    pub scope: ff.fs.MatchingScope = ff.fs.MatchingScope { branch: "all" }
+    pub home: ff.ml.HomeOverview = ff.ml.HomeOverview {
+        total_faces: 0, named_faces: 0, ignored_faces: 0, done_faces: 0,
+        album_total_faces: 0, album_named_faces: 0, fs_total_faces: 0, fs_named_faces: 0,
+        total_photos: 0, photos_with_faces: 0, photos_fully_named: 0,
+        named_people: 0, tree_people: 0, visible_people: 0, imports: [],
+    }
+    pub suggest_view: ff.ml.SuggestView = ff.ml.SuggestView {
+        singles: [], batches: [], tag_count: 0, only_count: 0, alike_count: 0,
+    }
+    pub check_rows: Vec<ff.ml.CheckAnomalyRow> = []
+    pub duplicates: Vec<ff.ml.DuplicatePair> = []
+    pub dates: Vec<ff.ml.PhotoDateEstimate> = []
+    pub protos: ff.ml.PersonPrototypes = ff.ml.PersonPrototypes { names: [], sample_ids: [] }
+    pub person_rep_face: Map<str, i64> = Map.new()
+    pub home_sample_idx: u64 = 0
+
+    // Per-screen state
+    pub groups: GroupsFilterState = GroupsFilterState {}
+    pub suggest_source: str = "all"
+    pub suggest_skipped: Set<i64> = Set.new()
+    pub leftovers_limit: u64 = 60
+    pub leftover_drafts: Map<i64, str> = Map.new()
+    pub check_window: str = "all"
+    pub check_ok_marks: Map<str, str> = Map.new()
+    pub people_filters: PeopleFilterState = PeopleFilterState {}
+    pub person_tab: PersonTab = .Photos
+    pub person_matches_min: f64 = 0.4
+    pub person_matches_source: str = "album"
+    pub person_matches_limit: u64 = 12
+    pub person_rename_draft: str = ""
+    pub portrait_blend_draft: str = ""
+    pub face_sim: FaceSimState = FaceSimState {}
+    pub gallery: GalleryViewState = GalleryViewState {}
+    pub timeline: TimelineViewState = TimelineViewState {}
+    pub map_view: MapViewState = MapViewState {}
+    pub tree_view: TreeViewState = TreeViewState {}
+    pub import_batch_filter: str = "unnamed"
+
+    // Global overlays & selection
+    pub viewer: ViewerState = ViewerState {}
+    pub selected_faces: Set<i64> = Set.new()
+    pub bulk_name_draft: str = ""
+    pub palette_open: bool = false
+    pub palette_query: str = ""
+    pub shortcuts_open: bool = false
+    pub toast_msg: str = ""
+    pub toast_is_error: bool = false
+    pub toast_can_undo: bool = false
+    pub redo_stack: Vec<i64> = []
+
+    // GPU texture registry (key -> ImageId) + pending keys requested during draw
+    pub textures: Map<str, ui.ImageId> = Map.new()
+    pub wanted_thumbs: Vec<i64> = []
+    pub wanted_photo: str = ""
+}
+
+pub enum Msg {
+    Noop
+    ToggleTheme
+    Navigate { route: Route }
+    OpenSection { section: Section }
+    RefreshAll
+
+    // Global overlays & shortcuts
+    OpenPalette
+    ClosePalette
+    SetPaletteQuery { text: str }
+    ToggleShortcuts
+    DismissToast
+    UndoLast
+    RedoLast
+    UndoEntry { id: i64 }
+    TakeSnapshotNow
+    ProcessInbox
+    ExportGedcom
+    ExportByPerson
+
+    // Photo Viewer
+    OpenPhoto { path: str }
+    ClosePhoto
+    ViewerStep { delta: i64 }
+    ViewerSetCaption { text: str }
+    ViewerSetDate { text: str }
+    ViewerSaveMeta
+    ViewerStartNameFace { face_id: i64 }
+    ViewerSetFaceDraft { text: str }
+    ViewerSaveFaceName { face_id: i64, name: str }
+    ViewerNobodyElse
+    ViewerRemovePhoto
+    ViewerToggleFsPanel
+
+    // Groups & Leftovers & Bulk selection
+    GroupsToggleFilters
+    GroupsSetSort { sort: str }
+    GroupsSetMinScore { min: f64 }
+    GroupsSetBranch { branch: str }
+    GroupsToggleFsOnly
+    GroupsToggleShowNamed
+    GroupsToggleMode
+    GroupsStep { delta: i64 }
+    GroupsSetNameDraft { text: str }
+    GroupsNameCluster { cluster_id: i64, name: str }
+    GroupsSkipCluster { cluster_id: i64 }
+    GroupsIgnoreCluster { cluster_id: i64 }
+    GroupsRegroup
+    ToggleSelectFace { face_id: i64 }
+    ClearSelection
+    SetBulkNameDraft { text: str }
+    BulkNameSelected
+    BulkIgnoreSelected
+    BulkSplitSelected
+    BulkRemoveNameSelected
+
+    // Leftovers
+    LeftoversShowMore
+    LeftoverSetDraft { face_id: i64, text: str }
+    LeftoverNameFace { face_id: i64, name: str }
+    LeftoverIgnoreFace { face_id: i64 }
+    LeftoversAcceptStrong
+
+    // Suggestions
+    SuggestSetSource { source: str }
+    SuggestAcceptSingle { face_id: i64, name: str }
+    SuggestRejectSingle { face_id: i64, name: str }
+    SuggestSkipSingle { face_id: i64 }
+    SuggestAcceptBatch { name: str, faces: Vec<i64> }
+
+    // Check names
+    CheckMarkOk { face_id: i64, name: str }
+    CheckChangeName { face_id: i64, new_name: str }
+    CheckRemoveName { face_id: i64 }
+
+    // People & Person Detail & Duplicates
+    PeopleSetSearch { text: str }
+    PeopleSetSort { sort: str }
+    PeopleSetSource { source: str }
+    PeopleToggleHasPhotos
+    PeopleToggleFilters
+    PeopleClearFilters
+    PersonSetTab { tab: PersonTab }
+    PersonSetRenameDraft { text: str }
+    PersonRenameSubmit { old_name: str }
+    PersonMatchSetSource { source: str }
+    PersonMatchSetMin { min: f64 }
+    PersonMatchAccept { face_id: i64, name: str }
+    PersonMatchShowMore
+    MergeDuplicate { keep: str, drop: str }
+
+    // Face similarity
+    FaceSimSetRef { text: str }
+    FaceSimSetCand { text: str }
+    FaceSimSetSpan { span: i64 }
+    FaceSimStepWindow { dir: i64 }
+    FaceSimSetRefMode { mode: str }
+    FaceSimSetSource { source: str }
+    FaceSimSetQuality { quality: str }
+    FaceSimToggleFilters
+    FaceSimReset
+    FaceSimShowMore
+
+    // Gallery & Timeline & Map & Home
+    HomeShufflePhoto
+    GallerySetInput { text: str }
+    GalleryAddPerson { name: str }
+    GalleryRemovePerson { name: str }
+    GallerySetMode { mode: str }
+    GallerySetSource { source: str }
+    GalleryClear
+    GalleryPage { delta: i64 }
+    TimelineSetPerson { text: str }
+    TimelineSelectDecade { decade: Option<i64> }
+    TimelineToggleUndated
+    TimelineSetYearDraft { text: str }
+    TimelineSavePhotoYear { path: str }
+    MapToggleMode
+    MapSelectPerson { name: str }
+    MapZoom { factor: f32 }
+
+    // Family tree
+    TreeSelect { name: str }
+    TreeFocusBranch { name: str }
+    TreeResetBranch
+    TreeToggleAll
+    TreeExpandParents { name: str }
+    TreeExpandChildren { name: str }
+    TreeSetTrayFilter { text: str }
+    TreeSetNewPersonDraft { text: str }
+    TreeAddPerson { name: str }
+    TreeRemovePerson { name: str }
+    TreeSetBorn { text: str }
+    TreeSetDied { text: str }
+    TreeSetSex { sex: str }
+    TreeSetFsid { text: str }
+    TreeSaveSelectedDetails
+    TreeSetRelTarget { text: str }
+    TreeLinkParent { parent: str, child: str }
+    TreeLinkPartner { a: str, b: str }
+    TreeUnlinkParent { parent: str, child: str }
+    TreeUnlinkPartner { a: str, b: str }
+    TreeZoom { factor: f32 }
+
+    // Imports
+    ImportsSetFilter { filter: str }
+    ImportsRestorePhoto { path: str }
+}
+
+/// Normalize FaceSimilarity age window bounds (parity with `web/43-face-similarity.js:normalize`).
+pub fn normalize_face_sim(mut st: FaceSimState) {
+    let span = if st.window_span == 1 || st.window_span == 3 || st.window_span == 5
+        || st.window_span == 10 || st.window_span == 20 || st.window_span == 40 || st.window_span == 121 {
+        st.window_span
+    } else { 10 }
+    st.window_span = span
+    if span == 121 {
+        st.age_start = 0
+    } else {
+        st.age_start = std.num.clamp(st.age_start, 0, 121 - span)
+    }
+    st.ref_min = std.num.clamp(st.ref_min, 0, 120)
+    st.ref_max = std.num.clamp(st.ref_max, st.ref_min, 120)
+}
+
+pub fn face_sim_window_bounds(st: FaceSimState) -> (i64, i64) {
+    if st.window_span == 121 { (0, 120) } else { (st.age_start, st.age_start + st.window_span - 1) }
+}
+
+pub fn recompute_face_sim(mut s: AppState) {
+    normalize_face_sim(mut s.face_sim)
+    let r = s.face_sim.reference.trim()
+    if r.is_empty() {
+        s.face_sim.result = .None
+        s.face_sim.error = ""
+        return
+    }
+    let (amin, amax) = face_sim_window_bounds(s.face_sim.clone())
+    let (rmin, rmax): (i64, i64) = if s.face_sim.ref_mode == "same" {
+        (amin, amax)
+    } else if s.face_sim.ref_mode == "custom" {
+        (s.face_sim.ref_min, s.face_sim.ref_max)
+    } else {
+        (0, 120)
+    }
+    let q = ff.ml.FaceSimilarityQuery {
+        name: r,
+        candidate: s.face_sim.candidate.trim(),
+        source: s.face_sim.source.clone(),
+        quality: s.face_sim.quality.clone(),
+        age_min: amin,
+        age_max: amax,
+        reference_min: rmin,
+        reference_max: rmax,
+        minimum_faces: s.face_sim.min_faces,
+        minimum_score_pct: s.face_sim.min_score_pct,
+        offset: 0,
+        limit: s.face_sim.limit,
+        include_hidden: s.face_sim.include_hidden,
+    }
+    match try ff.ml.compute_face_similarity(
+        q, s.photos.view_of(), s.faces.view_of(), s.emb.clone(),
+        s.attrs.clone(), s.labels.clone(), s.scope.clone(), s.hidden.clone(),
+    ) {
+        .Ok(res) => {
+            s.face_sim.result = .Some(res)
+            s.face_sim.error = ""
+        },
+        .Err(err) => {
+            s.face_sim.result = .None
+            s.face_sim.error = "$err"
+        },
+    }
+}
+
+/// Compute visible people in the nearby-family tree view (parity with `web/41-tree-view.js:treeVisibleNames`).
+pub fn tree_visible_names(tree: ff.core.TreeDoc, tv: TreeViewState) -> Vec<str> {
+    if tv.show_all || tv.branch_root.is_empty() || !tree.people.contains(tv.branch_root) {
+        let all: Vec<str> = []
+        for n in tree.people.keys_view() { all.push(n.clone()) }
+        all.sort()
+        return all
+    }
+    let parents_of: Map<str, Vec<str>> = Map.new()
+    let children_of: Map<str, Vec<str>> = Map.new()
+    let partners_of: Map<str, Vec<str>> = Map.new()
+    for e in tree.parents {
+        let pl = parents_of.get_cloned(e.1) ?? []
+        pl.push(e.0.clone())
+        parents_of.insert(e.1.clone(), move pl)
+        let cl = children_of.get_cloned(e.0) ?? []
+        cl.push(e.1.clone())
+        children_of.insert(e.0.clone(), move cl)
+    }
+    for e in tree.partners {
+        let la = partners_of.get_cloned(e.0) ?? []
+        la.push(e.1.clone())
+        partners_of.insert(e.0.clone(), move la)
+        let lb = partners_of.get_cloned(e.1) ?? []
+        lb.push(e.0.clone())
+        partners_of.insert(e.1.clone(), move lb)
+    }
+
+    let vis: Set<str> = Set.new()
+    vis.insert(tv.branch_root.clone())
+    // Direct parents, direct children, and direct partners of branch_root
+    if parents_of.get_view(tv.branch_root) is .Some(ps) {
+        for p in ps { vis.insert(p.clone()) }
+    }
+    if children_of.get_view(tv.branch_root) is .Some(cs) {
+        for c in cs { vis.insert(c.clone()) }
+    }
+    if partners_of.get_view(tv.branch_root) is .Some(pts) {
+        for pt in pts { vis.insert(pt.clone()) }
+    }
+
+    // Apply per-node up/down generation expansions (+ each added person's partners)
+    for start in tv.expanded_up.keys_view() {
+        let steps = tv.expanded_up.get_cloned(start) ?? 0
+        let frontier: Vec<str> = [start.clone()]
+        for _ in 0..steps {
+            let next: Vec<str> = []
+            for cur in frontier {
+                if parents_of.get_view(cur) is .Some(ps) {
+                    for p in ps {
+                        vis.insert(p.clone())
+                        next.push(p.clone())
+                        if partners_of.get_view(p) is .Some(pts) {
+                            for pt in pts { vis.insert(pt.clone()) }
+                        }
+                    }
+                }
+            }
+            frontier = next
+        }
+    }
+    for start in tv.expanded_down.keys_view() {
+        let steps = tv.expanded_down.get_cloned(start) ?? 0
+        let frontier: Vec<str> = [start.clone()]
+        for _ in 0..steps {
+            let next: Vec<str> = []
+            for cur in frontier {
+                if children_of.get_view(cur) is .Some(cs) {
+                    for c in cs {
+                        vis.insert(c.clone())
+                        next.push(c.clone())
+                        if partners_of.get_view(c) is .Some(pts) {
+                            for pt in pts { vis.insert(pt.clone()) }
+                        }
+                    }
+                }
+            }
+            frontier = next
+        }
+    }
+
+    let out: Vec<str> = []
+    for n in vis.items_view() { out.push(n.clone()) }
+    out.sort()
+    out
+}
+
+/// Reload all library JSON/`.npy` data and refresh derived views in `AppState`.
+pub fn reload_library_state(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+    s.photos = (try ff.core.load_photos(s.cfg)).ok() ?? []
+    s.faces = (try ff.core.load_faces(s.cfg.data)).ok() ?? []
+    s.emb = (try ff.core.load_embeddings(std.path.join(s.cfg.data, "embeddings.npy"))).ok() ?? ff.core.Float32Matrix.empty(512)
+    s.attrs = (try ff.core.load_attrs(s.cfg.data)).ok() ?? Map.new()
+    s.labels = (try ff.core.load_labels(s.cfg.data)).ok() ?? ff.core.LabelsDoc {}
+    s.tree = (try ff.core.load_tree(s.cfg.data)).ok() ?? ff.core.TreeDoc {}
+    s.identities = (try ff.core.load_people(s.cfg.data)).ok() ?? ff.core.PeopleDoc {}
+    s.clusters = (try ff.core.load_clusters(s.cfg.data)).ok() ?? ff.core.ClustersDoc {}
+    s.history = ff.core.load_history(s.cfg.data)
+    s.removed_photos = ff.core.load_removed_photos(s.cfg.data)
+    s.inbox_count = ff.ort.count_inbox_photos(s.cfg.library)
+
+    // Load map.json if present
+    let map_path = std.path.join(s.cfg.data, "map.json")
+    if (try std.sys.Fs.read_text(map_path)).ok() is .Some(mraw) {
+        if (try std.json.Value.parse(mraw)).ok() is .Some(mv) {
+            let xy: Vec<[f64; 2]> = []
+            if mv.get_view("xy") is .Some(arr) {
+                for i in 0..arr.len() {
+                    if arr.at_view(i) is .Some(pt) {
+                        let px = if pt.at_view(0) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+                        let py = if pt.at_view(1) is .Some(y) { y.as_f64() ?? 0.0 } else { 0.0 }
+                        xy.push([px, py])
+                    }
+                }
+            }
+            s.map_doc = ff.core.MapDoc {
+                xy,
+                tile: ff.core.json_i64_or(mv, "tile", 48),
+                cols: ff.core.json_i64_or(mv, "cols", 120),
+            }
+        }
+    }
+
+    s.hidden = ff.fs.hidden_names(s.identities.clone(), s.tree.clone(), s.photos.view_of(), s.faces.view_of(), s.labels.clone())
+    s.scope = (try ff.fs.load_scope(
+        s.cfg.data, s.photos.view_of(), s.identities.clone(), s.tree.clone(), .Some(s.groups.branch.clone()),
+    )).ok() ?? ff.fs.MatchingScope { branch: "all" }
+
+    s.protos = ff.ml.build_person_prototypes(s.faces.view_of(), s.emb.rows, s.labels.clone(), .Some(s.scope.clone()), s.hidden.clone())
+    s.home = ff.ml.compute_home_overview(s.cfg.album_name, s.photos.view_of(), s.faces.view_of(), s.labels.clone(), s.tree.clone(), s.hidden.clone())
+    s.suggest_view = ff.ml.build_suggestions(
+        s.photos.view_of(), s.faces.view_of(), s.emb.clone(), s.labels.clone(),
+        s.identities.clone(), s.scope.clone(), s.hidden.clone(), Set.new(), Map.new(),
+    )
+    s.check_rows = ff.ml.build_check_anomalies(s.faces.view_of(), s.emb.clone(), s.labels.clone(), s.check_ok_marks.clone())
+    s.duplicates = ff.ml.find_duplicate_people(
+        s.photos.view_of(), s.faces.view_of(), s.emb.clone(), s.labels.clone(),
+        s.tree.clone(), s.identities.clone(), s.hidden.clone(), Set.new(),
+    )
+    s.dates = ff.ml.estimate_all_photo_dates(
+        s.photos.view_of(), s.faces.view_of(), s.attrs.clone(), s.labels.clone(),
+        s.tree.clone(), s.identities.clone(), Map.new(), Map.new(), ff.core.current_year(),
+    )
+
+    // Pick representative face per person (first clear/largest face)
+    let reps: Map<str, i64> = Map.new()
+    for f in s.faces {
+        if s.labels.names.get_view("${f.id}") is .Some(nv) {
+            let nm = nv.to_owned()
+            if !nm.is_empty() && nm != "_ignore" && !reps.contains(nm) {
+                reps.insert(move nm, f.id)
+            }
+        }
+    }
+    s.person_rep_face = reps
+
+    // Initialize default tree branch root from home_person or first tree person
+    if s.tree_view.branch_root.is_empty() || !s.tree.people.contains(s.tree_view.branch_root) {
+        if !s.cfg.home_person.is_empty() && s.tree.people.contains(s.cfg.home_person) {
+            s.tree_view.branch_root = s.cfg.home_person.clone()
+        } else {
+            for n in s.tree.people.keys_view() {
+                s.tree_view.branch_root = n.clone()
+                break
+            }
+        }
+    }
+    if s.people_filters.root.is_empty() {
+        s.people_filters.root = s.tree_view.branch_root.clone()
+    }
+    if !s.face_sim.reference.is_empty() {
+        recompute_face_sim(mut s)
+    }
+}
+
+pub fn init_app_state(cfg: ff.core.AppConfig) -> AppState needs { std.sys.Fs, std.sys.Clock } {
+    let s = AppState { cfg: cfg.clone() }
+    reload_library_state(mut s)
+    s
+}
+
+/// Sync viewer drafts when opening a photo.
+priv fn open_photo_in_state(mut s: AppState, path: str) {
+    s.viewer.open = true
+    s.viewer.photo_path = path.clone()
+    s.viewer.naming_face_id = .None
+    s.viewer.face_name_draft = ""
+    s.viewer.fs_panel_open = false
+    s.viewer.status_note = ""
+    s.wanted_photo = path.clone()
+    for p in s.photos {
+        if p.path == path {
+            s.viewer.caption_draft = p.caption.clone()
+            s.viewer.date_draft = p.date.clone()
+            break
+        }
+    }
+}
+
+priv fn sync_tree_selected_drafts(mut s: AppState) {
+    let sel = s.tree_view.selected.clone()
+    if s.tree.people.get_view(sel) is .Some(tp) {
+        s.tree_view.born_draft = tp.born.clone()
+        s.tree_view.died_draft = tp.died.clone()
+        s.tree_view.sex_draft = tp.sex.clone()
+    } else {
+        s.tree_view.born_draft = ""
+        s.tree_view.died_draft = ""
+        s.tree_view.sex_draft = ""
+    }
+    if s.identities.entries.get_view(sel) is .Some(id) {
+        s.tree_view.fsid_draft = id.familysearch_id.clone()
+    } else {
+        s.tree_view.fsid_draft = ""
+    }
+}
+
+priv fn set_toast(mut s: AppState, msg: str, is_err: bool, can_undo: bool) {
+    s.toast_msg = msg.clone()
+    s.toast_is_error = is_err
+    s.toast_can_undo = can_undo
+}
+
+priv fn rename_person_everywhere(mut s: AppState, old_name: str, new_name: str) needs { std.sys.Fs, std.sys.Clock } fails { ff.core.Error } {
+    let clean = new_name.trim()
+    if clean.is_empty() || clean.starts_with("_") || clean == old_name {
+        fail .Invalid { message: "Enter a different valid name." }
+    }
+    let to_update: Vec<i64> = []
+    for fk in s.labels.names.keys_view() {
+        if (s.labels.names.get_cloned(fk) ?? "") == old_name {
+            if (try std.num.parse_i64(fk)).ok() is .Some(fid) {
+                to_update.push(fid)
+            }
+        }
+    }
+    if !to_update.is_empty() {
+        let _ = ff.core.apply_labels_batch(
+            s.cfg.data, s.faces.len().to_i64(),
+            [ff.core.LabelBatchItem { faces: to_update, name: .Some(clean.clone()) }],
+            false, false, "Renamed $old_name to $clean",
+        )?
+    }
+    let tree = ff.core.load_tree(s.cfg.data)?
+    if ff.core.rename_in_tree_doc(mut tree, old_name, clean) {
+        ff.core.save_tree(s.cfg.data, tree)?
+    }
+    let ppl = ff.core.load_people(s.cfg.data)?
+    if ff.core.rename_identity_in_doc(mut ppl, old_name, clean) {
+        ff.core.save_people(s.cfg.data, ppl)?
+    }
+    reload_library_state(mut s)
+}
+
+/// Pure + service-backed UI reducer handling every message across all 14 screens and overlays.
+pub fn update_app(
+    mut s: AppState,
+    move msg: Msg,
+    mut _cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ff.ort.OrtEngine } {
+    match move msg {
+        .Noop => {},
+        .ToggleTheme => { s.dark_mode = !s.dark_mode },
+        .Navigate { route } => {
+            s.palette_open = false
+            s.selected_faces.clear()
+            match route_section(route.clone()) {
+                .People => { s.last_people_route = route.clone() },
+                .Review => { s.last_review_route = route.clone() },
+                .Photos => { s.last_photos_route = route.clone() },
+                .Library => { s.last_library_route = route.clone() },
+                .Family => {},
+            }
+            if route is .PersonDetail { name } {
+                s.person_tab = .Photos
+                s.person_rename_draft = name.clone()
+                s.face_sim.reference = name.clone()
+                recompute_face_sim(mut s)
+            }
+            s.route = move route
+        },
+        .OpenSection { section } => {
+            let target: Route = match section {
+                .People => s.last_people_route.clone(),
+                .Review => s.last_review_route.clone(),
+                .Photos => s.last_photos_route.clone(),
+                .Family => .FamilyTree,
+                .Library => s.last_library_route.clone(),
+            }
+            s.selected_faces.clear()
+            s.route = move target
+        },
+        .RefreshAll => {
+            reload_library_state(mut s)
+            set_toast(mut s, "Library refreshed.", false, false)
+        },
+
+        // Overlays & Global Actions
+        .OpenPalette => { s.palette_open = true; s.palette_query = "" },
+        .ClosePalette => { s.palette_open = false },
+        .SetPaletteQuery { text } => { s.palette_query = move text },
+        .ToggleShortcuts => { s.shortcuts_open = !s.shortcuts_open },
+        .DismissToast => { s.toast_msg = ""; s.toast_can_undo = false },
+        .UndoLast => {
+            match try ff.core.undo_history_entry(s.cfg.data, .None) {
+                .Ok(res) => {
+                    if res.ok {
+                        s.redo_stack.push(res.entry_id)
+                        reload_library_state(mut s)
+                        set_toast(mut s, "Undid last change.", false, false)
+                    } else {
+                        set_toast(mut s, res.message, false, false)
+                    }
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .RedoLast => {
+            if (try s.redo_stack.pop()).ok() is .Some(eid) {
+                match try ff.core.undo_history_entry(s.cfg.data, .Some(eid)) {
+                    .Ok(res) => {
+                        if res.ok {
+                            reload_library_state(mut s)
+                            set_toast(mut s, "Redid change.", false, true)
+                        } else {
+                            set_toast(mut s, res.message, false, false)
+                        }
+                    },
+                    .Err(e) => set_toast(mut s, "$e", true, false),
+                }
+            } else {
+                set_toast(mut s, "Nothing to redo.", false, false)
+            }
+        },
+        .UndoEntry { id } => {
+            match try ff.core.undo_history_entry(s.cfg.data, .Some(id)) {
+                .Ok(res) => {
+                    if res.ok {
+                        reload_library_state(mut s)
+                        set_toast(mut s, "Reverted entry #$id.", false, false)
+                    } else {
+                        set_toast(mut s, res.message, false, false)
+                    }
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .TakeSnapshotNow => {
+            match try ff.core.take_snapshot(s.cfg.data) {
+                .Ok(.Some(stamp)) => set_toast(mut s, "Saved snapshot $stamp.", false, false),
+                .Ok(.None) => set_toast(mut s, "No changes since the last snapshot.", false, false),
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .ProcessInbox => {
+            let models = ff.ort.resolve_model_paths(s.cfg.clone())
+            match try ff.ort.run_inbox_pipeline(s.cfg.clone(), models) {
+                .Ok(rep) => {
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Imported ${rep.added} photo(s), ${rep.faces_added} face(s) (${rep.duplicates} duplicates).", false, false)
+                },
+                .Err(e) => set_toast(mut s, "Import error: $e", true, false),
+            }
+        },
+        .ExportGedcom => {
+            let fs_ids: Map<str, str> = Map.new()
+            for n in s.identities.entries.keys_view() {
+                if s.identities.entries.get_view(n) is .Some(id) {
+                    if !id.familysearch_id.is_empty() { fs_ids.insert(n.clone(), id.familysearch_id.clone()) }
+                }
+            }
+            let ged = ff.core.export_gedcom_today(s.tree.clone(), Map.new(), fs_ids)
+            let out_path = std.path.join(s.cfg.data, "family-tree.ged")
+            match try std.sys.Fs.write_atomic(out_path.clone(), std.bytes.of_str(ged)) {
+                .Ok(_) => set_toast(mut s, "Exported GEDCOM to $out_path", false, false),
+                .Err(e) => set_toast(mut s, "GEDCOM export failed: $e", true, false),
+            }
+        },
+        .ExportByPerson => {
+            match try ff.core.export_by_person(s.cfg.clone(), s.photos.view_of(), s.faces.view_of(), s.labels.clone()) {
+                .Ok(rep) => set_toast(mut s, "Exported ${rep.people_dirs} person folder(s) to ${rep.out_dir}", false, false),
+                .Err(e) => set_toast(mut s, "Export failed: $e", true, false),
+            }
+        },
+
+        // Photo Viewer
+        .OpenPhoto { path } => { open_photo_in_state(mut s, path) },
+        .ClosePhoto => { s.viewer.open = false },
+        .ViewerStep { delta } => {
+            if s.photos.is_empty() { return }
+            let cur: i64 = 0
+            for i in 0..s.photos.len() {
+                if s.photos[i].path == s.viewer.photo_path { cur = i.to_i64(); break }
+            }
+            let n = s.photos.len().to_i64()
+            let next = ((cur + delta) % n + n) % n
+            let np = s.photos[next.to_u64()].path.clone()
+            open_photo_in_state(mut s, np)
+        },
+        .ViewerSetCaption { text } => { s.viewer.caption_draft = move text },
+        .ViewerSetDate { text } => { s.viewer.date_draft = move text },
+        .ViewerSaveMeta => {
+            match try ff.core.edit_photo_record(
+                s.cfg.clone(), s.viewer.photo_path.clone(),
+                .Some(s.viewer.caption_draft.clone()), .Some(s.viewer.date_draft.clone()),
+            ) {
+                .Ok(res) => {
+                    s.redo_stack.clear()
+                    reload_library_state(mut s)
+                    s.viewer.caption_draft = res.caption
+                    s.viewer.date_draft = res.date
+                    set_toast(mut s, if res.changed { "Saved photo details." } else { "No changes to save." }, false, res.changed)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .ViewerStartNameFace { face_id } => {
+            s.viewer.naming_face_id = .Some(face_id)
+            s.viewer.face_name_draft = s.labels.names.get_cloned("$face_id") ?? ""
+            if s.viewer.face_name_draft == "_ignore" { s.viewer.face_name_draft = "" }
+        },
+        .ViewerSetFaceDraft { text } => { s.viewer.face_name_draft = move text },
+        .ViewerSaveFaceName { face_id, name } => {
+            let opt_n: Option<str> = if name.trim().is_empty() { .None } else { .Some(name.trim()) }
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: [face_id], name: opt_n }],
+                false, false, "Named face #$face_id",
+            ) {
+                .Ok(_) => {
+                    s.redo_stack.clear()
+                    s.viewer.naming_face_id = .None
+                    s.viewer.face_name_draft = ""
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Saved face name.", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .ViewerNobodyElse => {
+            // Exact `only_unnamed: true` single undoable write (parity with `web/30-viewer.js` & `test_nobody_else.mjs`)
+            let unnamed: Vec<i64> = []
+            for f in s.faces {
+                if f.photo == s.viewer.photo_path && !s.labels.names.contains("${f.id}") {
+                    unnamed.push(f.id)
+                }
+            }
+            if unnamed.is_empty() {
+                s.viewer.status_note = "No unnamed faces remaining."
+                return
+            }
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: unnamed, name: .Some("_ignore") }],
+                true, false, "Ignored remaining unnamed faces",
+            ) {
+                .Ok(res) => {
+                    s.redo_stack.clear()
+                    reload_library_state(mut s)
+                    let n = res.changed.len()
+                    s.viewer.status_note = if n > 0 { "Ignored $n unnamed face(s)." } else { "No unnamed faces changed." }
+                    set_toast(mut s, s.viewer.status_note.clone(), false, n > 0)
+                },
+                .Err(e) => {
+                    s.viewer.status_note = "$e"
+                    set_toast(mut s, "$e", true, false)
+                },
+            }
+        },
+        .ViewerRemovePhoto => {
+            let p = s.viewer.photo_path.clone()
+            match try ff.core.remove_photos(s.cfg.clone(), [p], s.faces.view_of()) {
+                .Ok(_) => {
+                    s.viewer.open = false
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Moved photo to Removed photos.", false, false)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .ViewerToggleFsPanel => { s.viewer.fs_panel_open = !s.viewer.fs_panel_open },
+
+        // Groups & Bulk selection
+        .GroupsToggleFilters => { s.groups.filters_open = !s.groups.filters_open },
+        .GroupsSetSort { sort } => { s.groups.sort = move sort; s.groups.cursor = 0 },
+        .GroupsSetMinScore { min } => { s.groups.min_score = min; s.groups.cursor = 0 },
+        .GroupsSetBranch { branch } => {
+            s.groups.branch = move branch
+            s.groups.cursor = 0
+            reload_library_state(mut s)
+        },
+        .GroupsToggleFsOnly => { s.groups.show_fs_only = !s.groups.show_fs_only },
+        .GroupsToggleShowNamed => { s.groups.show_named = !s.groups.show_named },
+        .GroupsToggleMode => { s.groups.one_at_a_time = !s.groups.one_at_a_time },
+        .GroupsStep { delta } => {
+            let next = s.groups.cursor.to_i64() + delta
+            s.groups.cursor = if next < 0 { 0 } else { next.to_u64() }
+            s.groups.name_draft = ""
+        },
+        .GroupsSetNameDraft { text } => { s.groups.name_draft = move text },
+        .GroupsNameCluster { cluster_id, name } => {
+            let clean = name.trim()
+            if clean.is_empty() || clean.starts_with("_") {
+                set_toast(mut s, "Enter a valid person name.", true, false)
+                return
+            }
+            let fids: Vec<i64> = []
+            for c in s.clusters.clusters {
+                if c.id == cluster_id {
+                    for fid in c.faces {
+                        if !s.labels.names.contains("$fid") { fids.push(fid) }
+                    }
+                    break
+                }
+            }
+            if fids.is_empty() { return }
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: fids, name: .Some(clean.clone()) }],
+                true, false, "Named group as $clean",
+            ) {
+                .Ok(res) => {
+                    s.redo_stack.clear()
+                    s.groups.name_draft = ""
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Named ${res.changed.len()} face(s) as $clean.", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .GroupsSkipCluster { cluster_id } => {
+            s.groups.skipped_groups.insert(cluster_id)
+            s.groups.name_draft = ""
+        },
+        .GroupsIgnoreCluster { cluster_id } => {
+            let fids: Vec<i64> = []
+            for c in s.clusters.clusters {
+                if c.id == cluster_id {
+                    for fid in c.faces {
+                        if !s.labels.names.contains("$fid") { fids.push(fid) }
+                    }
+                    break
+                }
+            }
+            if fids.is_empty() { return }
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: fids, name: .Some("_ignore") }],
+                true, false, "Ignored group #$cluster_id",
+            ) {
+                .Ok(res) => {
+                    s.redo_stack.clear()
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Ignored ${res.changed.len()} face(s).", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .GroupsRegroup => {
+            let named_excl: Set<i64> = Set.new()
+            for fk in s.labels.names.keys_view() {
+                if (try std.num.parse_i64(fk)).ok() is .Some(fid) { named_excl.insert(fid) }
+            }
+            for r in s.labels.rejected { named_excl.insert(r) }
+            let caps = ff.core.photos_captions(s.photos.view_of())
+            let doc = ff.ml.build_clusters(
+                s.faces.view_of(), s.emb.clone(), caps, named_excl, s.scope.clone(), ff.ml.DEFAULT_CLUSTER_THRESHOLD,
+            )
+            match try ff.core.save_clusters(std.path.join(s.cfg.data, "clusters.json"), doc) {
+                .Ok(_) => {
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Regrouped unnamed faces (${s.clusters.clusters.len()} groups).", false, false)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .ToggleSelectFace { face_id } => {
+            if s.selected_faces.contains(face_id) {
+                let _ = s.selected_faces.remove(face_id)
+            } else {
+                let _ = s.selected_faces.insert(face_id)
+            }
+        },
+        .ClearSelection => { s.selected_faces.clear(); s.bulk_name_draft = "" },
+        .SetBulkNameDraft { text } => { s.bulk_name_draft = move text },
+        .BulkNameSelected => {
+            let clean = s.bulk_name_draft.trim()
+            if clean.is_empty() || clean.starts_with("_") {
+                set_toast(mut s, "Enter a person name first.", true, false)
+                return
+            }
+            let fids: Vec<i64> = []
+            for fid in s.selected_faces.items_view() { fids.push(fid) }
+            if fids.is_empty() { return }
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: fids, name: .Some(clean.clone()) }],
+                false, false, "Named selected faces as $clean",
+            ) {
+                .Ok(res) => {
+                    s.redo_stack.clear()
+                    s.selected_faces.clear()
+                    s.bulk_name_draft = ""
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Named ${res.changed.len()} face(s) as $clean.", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .BulkIgnoreSelected => {
+            let fids: Vec<i64> = []
+            for fid in s.selected_faces.items_view() { fids.push(fid) }
+            if fids.is_empty() { return }
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: fids, name: .Some("_ignore") }],
+                false, false, "Ignored selected faces",
+            ) {
+                .Ok(res) => {
+                    s.redo_stack.clear()
+                    s.selected_faces.clear()
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Ignored ${res.changed.len()} face(s).", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .BulkRemoveNameSelected => {
+            let fids: Vec<i64> = []
+            for fid in s.selected_faces.items_view() { fids.push(fid) }
+            if fids.is_empty() { return }
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: fids, name: .None }],
+                false, true, "Removed names from selected faces",
+            ) {
+                .Ok(res) => {
+                    s.redo_stack.clear()
+                    s.selected_faces.clear()
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Removed ${res.changed.len()} name(s).", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .BulkSplitSelected => {
+            let fids: Vec<i64> = []
+            for fid in s.selected_faces.items_view() { fids.push(fid) }
+            let caps = ff.core.photos_captions(s.photos.view_of())
+            match try ff.ml.split_cluster(s.clusters.clone(), fids.view_of(), s.faces.view_of(), s.emb.clone(), caps) {
+                .Ok((new_doc, new_id, moved)) => {
+                    match try ff.core.save_clusters(std.path.join(s.cfg.data, "clusters.json"), new_doc) {
+                        .Ok(_) => {
+                            s.selected_faces.clear()
+                            reload_library_state(mut s)
+                            set_toast(mut s, "Split $moved face(s) into group #$new_id.", false, false)
+                        },
+                        .Err(e) => set_toast(mut s, "$e", true, false),
+                    }
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+
+        // Leftovers
+        .LeftoversShowMore => { s.leftovers_limit += 60 },
+        .LeftoverSetDraft { face_id, text } => { s.leftover_drafts.insert(face_id, move text) },
+        .LeftoverNameFace { face_id, name } => {
+            let clean = name.trim()
+            if clean.is_empty() || clean.starts_with("_") { return }
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: [face_id], name: .Some(clean.clone()) }],
+                true, false, "Named leftover face as $clean",
+            ) {
+                .Ok(_) => {
+                    s.redo_stack.clear()
+                    let _ = s.leftover_drafts.remove(face_id)
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Named face #$face_id as $clean.", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .LeftoverIgnoreFace { face_id } => {
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: [face_id], name: .Some("_ignore") }],
+                true, false, "Ignored leftover face #$face_id",
+            ) {
+                .Ok(_) => {
+                    s.redo_stack.clear()
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Ignored face #$face_id.", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .LeftoversAcceptStrong => {
+            let grouped: Set<i64> = Set.new()
+            for c in s.clusters.clusters { for fid in c.faces { grouped.insert(fid) } }
+            let batch: Vec<ff.core.LabelBatchItem> = []
+            for f in s.faces {
+                if s.labels.names.contains("${f.id}") || grouped.contains(f.id) || !s.scope.allows_face(f) { continue }
+                let tops = ff.ml.top_person_matches_for_face(s.emb, f.id, s.protos, 1, 0.50)
+                if !tops.is_empty() {
+                    batch.push(ff.core.LabelBatchItem { faces: [f.id], name: .Some(tops[0].name.clone()) })
+                }
+            }
+            if batch.is_empty() {
+                set_toast(mut s, "No strong matches (≥ 50%) found.", false, false)
+                return
+            }
+            match try ff.core.apply_labels_batch(s.cfg.data, s.faces.len().to_i64(), batch.view_of(), true, false, "Accepted strong leftover matches") {
+                .Ok(res) => {
+                    s.redo_stack.clear()
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Accepted ${res.changed.len()} strong match(es).", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+
+        // Suggestions
+        .SuggestSetSource { source } => { s.suggest_source = move source },
+        .SuggestAcceptSingle { face_id, name } => {
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: [face_id], name: .Some(name.clone()) }],
+                true, false, "Accepted suggestion: $name",
+            ) {
+                .Ok(_) => {
+                    s.redo_stack.clear()
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Named face #$face_id as $name.", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .SuggestRejectSingle { face_id, name } => {
+            s.suggest_skipped.insert(face_id)
+            set_toast(mut s, "Marked face #$face_id as not $name.", false, false)
+        },
+        .SuggestSkipSingle { face_id } => { let _ = s.suggest_skipped.insert(face_id) },
+        .SuggestAcceptBatch { name, faces } => {
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces, name: .Some(name.clone()) }],
+                true, false, "Accepted batch suggestions for $name",
+            ) {
+                .Ok(res) => {
+                    s.redo_stack.clear()
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Named ${res.changed.len()} face(s) as $name.", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+
+        // Check names
+        .CheckMarkOk { face_id, name } => {
+            s.check_ok_marks.insert("$face_id", move name)
+            reload_library_state(mut s)
+            set_toast(mut s, "Marked face #$face_id as looks right.", false, false)
+        },
+        .CheckChangeName { face_id, new_name } => {
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: [face_id], name: .Some(new_name.clone()) }],
+                false, false, "Changed face #$face_id to $new_name",
+            ) {
+                .Ok(_) => {
+                    s.redo_stack.clear()
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Changed face #$face_id to $new_name.", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .CheckRemoveName { face_id } => {
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: [face_id], name: .None }],
+                false, true, "Removed name from face #$face_id",
+            ) {
+                .Ok(_) => {
+                    s.redo_stack.clear()
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Removed name from face #$face_id.", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+
+        // People & Person detail & Duplicates
+        .PeopleSetSearch { text } => { s.people_filters.search = move text },
+        .PeopleSetSort { sort } => { s.people_filters.sort = move sort },
+        .PeopleSetSource { source } => { s.people_filters.source = move source },
+        .PeopleToggleHasPhotos => { s.people_filters.has_photos_only = !s.people_filters.has_photos_only },
+        .PeopleToggleFilters => { s.people_filters.filters_open = !s.people_filters.filters_open },
+        .PeopleClearFilters => {
+            s.people_filters = PeopleFilterState { source: "all", has_photos_only: false, root: s.tree_view.branch_root.clone() }
+        },
+        .PersonSetTab { tab } => { s.person_tab = tab },
+        .PersonSetRenameDraft { text } => { s.person_rename_draft = move text },
+        .PersonRenameSubmit { old_name } => {
+            let new_n = s.person_rename_draft.trim()
+            match try rename_person_everywhere(mut s, old_name, new_n.clone()) {
+                .Ok(_) => {
+                    s.route = .PersonDetail { name: new_n.clone() }
+                    set_toast(mut s, "Renamed to $new_n.", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .PersonMatchSetSource { source } => { s.person_matches_source = move source; s.person_matches_limit = 12 },
+        .PersonMatchSetMin { min } => { s.person_matches_min = min; s.person_matches_limit = 12 },
+        .PersonMatchShowMore => { s.person_matches_limit += 12 },
+        .PersonMatchAccept { face_id, name } => {
+            match try ff.core.apply_labels_batch(
+                s.cfg.data, s.faces.len().to_i64(),
+                [ff.core.LabelBatchItem { faces: [face_id], name: .Some(name.clone()) }],
+                true, false, "Added likely match for $name",
+            ) {
+                .Ok(_) => {
+                    s.redo_stack.clear()
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Added match for $name.", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .MergeDuplicate { keep, drop } => {
+            match try rename_person_everywhere(mut s, drop.clone(), keep.clone()) {
+                .Ok(_) => set_toast(mut s, "Merged $drop into $keep.", false, true),
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+
+        // Face similarity
+        .FaceSimSetRef { text } => { s.face_sim.reference = move text; s.face_sim.limit = 12; recompute_face_sim(mut s) },
+        .FaceSimSetCand { text } => { s.face_sim.candidate = move text; s.face_sim.limit = 12; recompute_face_sim(mut s) },
+        .FaceSimSetSpan { span } => { s.face_sim.window_span = span; s.face_sim.limit = 12; recompute_face_sim(mut s) },
+        .FaceSimStepWindow { dir } => {
+            if s.face_sim.window_span < 121 {
+                s.face_sim.age_start += dir * s.face_sim.window_span
+                recompute_face_sim(mut s)
+            }
+        },
+        .FaceSimSetRefMode { mode } => { s.face_sim.ref_mode = move mode; recompute_face_sim(mut s) },
+        .FaceSimSetSource { source } => { s.face_sim.source = move source; recompute_face_sim(mut s) },
+        .FaceSimSetQuality { quality } => { s.face_sim.quality = move quality; recompute_face_sim(mut s) },
+        .FaceSimToggleFilters => { s.face_sim.filters_open = !s.face_sim.filters_open },
+        .FaceSimReset => {
+            let keep_ref = s.face_sim.reference.clone()
+            s.face_sim = FaceSimState { reference: keep_ref }
+            recompute_face_sim(mut s)
+        },
+        .FaceSimShowMore => { s.face_sim.limit += 12; recompute_face_sim(mut s) },
+
+        // Home, Gallery, Timeline, Map
+        .HomeShufflePhoto => { s.home_sample_idx += 1 },
+        .GallerySetInput { text } => { s.gallery.person_input = move text },
+        .GalleryAddPerson { name } => {
+            let t = name.trim()
+            if !t.is_empty() && !s.gallery.selected_people.contains(t) {
+                s.gallery.selected_people.push(move t)
+                s.gallery.person_input = ""
+                s.gallery.page = 0
+            }
+        },
+        .GalleryRemovePerson { name } => {
+            s.gallery.selected_people.retain { x => x != name }
+            s.gallery.page = 0
+        },
+        .GallerySetMode { mode } => { s.gallery.mode = move mode; s.gallery.page = 0 },
+        .GallerySetSource { source } => { s.gallery.source = move source; s.gallery.page = 0 },
+        .GalleryClear => { s.gallery = GalleryViewState {} },
+        .GalleryPage { delta } => {
+            let next = s.gallery.page.to_i64() + delta
+            s.gallery.page = if next < 0 { 0 } else { next.to_u64() }
+        },
+        .TimelineSetPerson { text } => { s.timeline.person_filter = move text },
+        .TimelineSelectDecade { decade } => { s.timeline.selected_decade = decade; s.timeline.show_undated = false },
+        .TimelineToggleUndated => { s.timeline.show_undated = !s.timeline.show_undated; s.timeline.selected_decade = .None },
+        .TimelineSetYearDraft { text } => { s.timeline.inline_year_draft = move text },
+        .TimelineSavePhotoYear { path } => {
+            match try ff.core.edit_photo_record(s.cfg.clone(), path, .None, .Some(s.timeline.inline_year_draft.clone())) {
+                .Ok(_) => {
+                    s.timeline.inline_year_draft = ""
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Saved photo year.", false, true)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .MapToggleMode => { s.map_view.people_mode = !s.map_view.people_mode },
+        .MapSelectPerson { name } => { s.map_view.selected_person = move name },
+        .MapZoom { factor } => { s.map_view.zoom = std.num.clamp(s.map_view.zoom * factor, 0.5, 16.0) },
+
+        // Family Tree
+        .TreeSelect { name } => {
+            s.tree_view.selected = move name
+            sync_tree_selected_drafts(mut s)
+        },
+        .TreeFocusBranch { name } => {
+            s.tree_view.branch_root = name.clone()
+            s.tree_view.selected = move name
+            s.tree_view.show_all = false
+            s.tree_view.expanded_up.clear()
+            s.tree_view.expanded_down.clear()
+            sync_tree_selected_drafts(mut s)
+        },
+        .TreeResetBranch => {
+            s.tree_view.show_all = false
+            s.tree_view.expanded_up.clear()
+            s.tree_view.expanded_down.clear()
+        },
+        .TreeToggleAll => { s.tree_view.show_all = !s.tree_view.show_all },
+        .TreeExpandParents { name } => {
+            let prev = s.tree_view.expanded_up.get_cloned(name) ?? 0
+            s.tree_view.expanded_up.insert(move name, prev + 1)
+        },
+        .TreeExpandChildren { name } => {
+            let prev = s.tree_view.expanded_down.get_cloned(name) ?? 0
+            s.tree_view.expanded_down.insert(move name, prev + 1)
+        },
+        .TreeSetTrayFilter { text } => { s.tree_view.tray_filter = move text },
+        .TreeSetNewPersonDraft { text } => { s.tree_view.new_person_draft = move text },
+        .TreeAddPerson { name } => {
+            let t = name.trim()
+            if t.is_empty() { return }
+            let doc = s.tree.clone()
+            if !doc.people.contains(t) {
+                doc.people.insert(t.clone(), ff.core.TreePerson {})
+                match try ff.core.save_tree(s.cfg.data, doc) {
+                    .Ok(_) => {
+                        s.tree_view.new_person_draft = ""
+                        s.tree_view.selected = t.clone()
+                        if s.tree_view.branch_root.is_empty() { s.tree_view.branch_root = t.clone() }
+                        reload_library_state(mut s)
+                        sync_tree_selected_drafts(mut s)
+                        set_toast(mut s, "Added $t to the family tree.", false, false)
+                    },
+                    .Err(e) => set_toast(mut s, "$e", true, false),
+                }
+            }
+        },
+        .TreeRemovePerson { name } => {
+            let doc = s.tree.clone()
+            let _ = doc.people.remove(name)
+            match try ff.core.save_tree(s.cfg.data, doc) {
+                .Ok(_) => {
+                    if s.tree_view.selected == name { s.tree_view.selected = "" }
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Removed $name from the family tree.", false, false)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .TreeSetBorn { text } => { s.tree_view.born_draft = move text },
+        .TreeSetDied { text } => { s.tree_view.died_draft = move text },
+        .TreeSetSex { sex } => { s.tree_view.sex_draft = move sex },
+        .TreeSetFsid { text } => { s.tree_view.fsid_draft = move text },
+        .TreeSaveSelectedDetails => {
+            let sel = s.tree_view.selected.clone()
+            if sel.is_empty() || !s.tree.people.contains(sel) { return }
+            let doc = s.tree.clone()
+            doc.people.insert(sel.clone(), ff.core.TreePerson {
+                born: s.tree_view.born_draft.trim(),
+                died: s.tree_view.died_draft.trim(),
+                sex: s.tree_view.sex_draft.trim(),
+            })
+            let _ = try ff.core.save_tree(s.cfg.data, doc)
+            let fid = ff.core.ascii_upper(s.tree_view.fsid_draft.trim())
+            if !fid.is_empty() {
+                let ppl = s.identities.clone()
+                ff.core.link_identity_in_doc(mut ppl, sel, "", fid)
+                let _ = try ff.core.save_people(s.cfg.data, ppl)
+            }
+            reload_library_state(mut s)
+            set_toast(mut s, "Saved tree details.", false, false)
+        },
+        .TreeSetRelTarget { text } => { s.tree_view.rel_target_draft = move text },
+        .TreeLinkParent { parent, child } => {
+            let doc = s.tree.clone()
+            if !doc.people.contains(parent) { doc.people.insert(parent.clone(), ff.core.TreePerson {}) }
+            if !doc.people.contains(child) { doc.people.insert(child.clone(), ff.core.TreePerson {}) }
+            doc.parents.push((parent.clone(), child.clone()))
+            if ff.fs.check_parent_cycles(doc.parents.view_of()) is .Some(msg) {
+                set_toast(mut s, msg, true, false)
+                return
+            }
+            match try ff.core.save_tree(s.cfg.data, doc) {
+                .Ok(_) => {
+                    s.tree_view.rel_target_draft = ""
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Linked $parent as parent of $child.", false, false)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .TreeLinkPartner { a, b } => {
+            let doc = s.tree.clone()
+            if !doc.people.contains(a) { doc.people.insert(a.clone(), ff.core.TreePerson {}) }
+            if !doc.people.contains(b) { doc.people.insert(b.clone(), ff.core.TreePerson {}) }
+            doc.partners.push((a.clone(), b.clone()))
+            match try ff.core.save_tree(s.cfg.data, doc) {
+                .Ok(_) => {
+                    s.tree_view.rel_target_draft = ""
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Linked $a and $b as partners.", false, false)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+        .TreeUnlinkParent { parent, child } => {
+            let doc = s.tree.clone()
+            doc.parents.retain { e => !(e.0 == parent && e.1 == child) }
+            let _ = try ff.core.save_tree(s.cfg.data, doc)
+            reload_library_state(mut s)
+        },
+        .TreeUnlinkPartner { a, b } => {
+            let doc = s.tree.clone()
+            doc.partners.retain { e => !((e.0 == a && e.1 == b) || (e.0 == b && e.1 == a)) }
+            let _ = try ff.core.save_tree(s.cfg.data, doc)
+            reload_library_state(mut s)
+        },
+        .TreeZoom { factor } => { s.tree_view.zoom = std.num.clamp(s.tree_view.zoom * factor, 0.35, 2.5) },
+
+        // Imports
+        .ImportsSetFilter { filter } => { s.import_batch_filter = move filter },
+        .ImportsRestorePhoto { path } => {
+            match try ff.core.restore_photos(s.cfg.clone(), [path.clone()]) {
+                .Ok(_) => {
+                    reload_library_state(mut s)
+                    set_toast(mut s, "Restored $path to the library.", false, false)
+                },
+                .Err(e) => set_toast(mut s, "$e", true, false),
+            }
+        },
+    }
+}

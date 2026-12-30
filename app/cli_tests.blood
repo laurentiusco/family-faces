@@ -1,0 +1,79 @@
+namespace ff.app
+
+// End-to-end CLI dispatch & multi-command integration tests.
+
+test "cli arg parsing handles flags, equals syntax, and subcommands" {
+    let a = parse_cli_args(["--library", "/tmp/alb", "--no-scan", "cluster", "0.60", "--only-unnamed"])
+    assert a.library == "/tmp/alb"
+    assert a.no_scan
+    assert a.command == "cluster"
+    assert a.only_unnamed
+    assert a.positional.len() == 1 && a.positional[0] == "0.60"
+
+    let b = parse_cli_args(["--library=/tmp/x", "--data=/tmp/d", "--apply", "orient"])
+    assert b.library == "/tmp/x"
+    assert b.data == "/tmp/d"
+    assert b.apply
+    assert b.command == "orient"
+}
+
+test "cli help, version, status, cluster, map, gedcom, export, and bakeoff end-to-end" {
+    provide { std.sys.Host, ff.ort.OrtEngine.Mock } {
+        assert dispatch_cli(["--help"]) == 0u8
+        assert dispatch_cli(["--version"]) == 0u8
+        assert dispatch_cli(["nonexistent-cmd"]) == 2u8
+
+        let tmp = std.r#test.TempDir.with_prefix("ff-cli-e2e-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lib = tmp.path()
+        let data = std.path.join(lib, ".family-faces")
+        std.sys.Fs.make_dir_all(data)?
+
+        // Create a real JPEG photo on disk so export & attrs work end-to-end
+        let px = Vec.filled<u8>(64 * 64 * 4, 150u8)
+        let img = image.Image { w: 64u32, h: 64u32, pixels: move px }
+        let flat = image.flatten_rgba(img, 0xFFFFFFu32)?
+        let jpg = image.jpeg_encode_420(flat, 90u32)?
+        std.sys.Fs.write_atomic(std.path.join(lib, "fam1.jpg"), jpg)?
+
+        ff.core.save_photos(data.clone(), [
+            ff.core.PhotoRecord { path: "fam1.jpg", caption: "Jane 1980", date: "1980", date_source: "manual" },
+        ])?
+        ff.core.save_faces(data.clone(), [
+            ff.core.FaceRecord { id: 0, photo: "fam1.jpg", bbox: [8.0, 8.0, 48.0, 48.0], score: 0.99 },
+            ff.core.FaceRecord { id: 1, photo: "fam1.jpg", bbox: [10.0, 10.0, 50.0, 50.0], score: 0.97 },
+        ])?
+        let edata = Vec.filled<f32>(2 * 512, 0.0f32)
+        edata[0] = 1.0f32
+        edata[512] = 0.98f32
+        edata[513] = 0.199f32
+        ff.core.save_embeddings(
+            std.path.join(data, "embeddings.npy"),
+            ff.core.Float32Matrix { rows: 2, cols: 512, data: move edata },
+        )?
+        let labels = ff.core.LabelsDoc {}
+        labels.names.insert("0", "Jane Doe")
+        ff.core.save_labels(data.clone(), labels)?
+
+        let tree = ff.core.TreeDoc {}
+        tree.people.insert("Jane Doe", ff.core.TreePerson { born: "1950", sex: "F" })
+        ff.core.save_tree(data.clone(), tree)?
+
+        assert dispatch_cli(["--library", lib.clone(), "--data", data.clone(), "status"]) == 0u8
+        assert dispatch_cli(["--library", lib.clone(), "--data", data.clone(), "cluster", "0.55"]) == 0u8
+        assert (std.sys.Fs.exists(std.path.join(data, "clusters.json")) catch { std.sys.IoError { .. } => false })
+
+        assert dispatch_cli(["--library", lib.clone(), "--data", data.clone(), "map"]) == 0u8
+        assert (std.sys.Fs.exists(std.path.join(data, "map.json")) catch { std.sys.IoError { .. } => false })
+
+        let ged_out = std.path.join(data, "out.ged")
+        assert dispatch_cli(["--library", lib.clone(), "--data", data.clone(), "gedcom", ged_out.clone()]) == 0u8
+        let ged_txt = std.sys.Fs.read_text(ged_out)?
+        assert ged_txt.contains("0 HEAD") && ged_txt.contains("Jane /Doe/")
+
+        assert dispatch_cli(["--library", lib.clone(), "--data", data.clone(), "export"]) == 0u8
+        assert (std.sys.Fs.exists(std.path.join(std.path.join(lib, "_by_person"), "people_in_photos.csv")) catch { std.sys.IoError { .. } => false })
+
+        assert dispatch_cli(["--library", lib.clone(), "--data", data.clone(), "bakeoff"]) == 0u8
+    }
+}

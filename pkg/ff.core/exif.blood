@@ -1,0 +1,379 @@
+namespace ff.core
+
+// Pure-Blood EXIF/XMP metadata parser and EXIF orientation transpose on RGBA8 images.
+// Reads EXIF orientation (tag 274), camera Make/Model (271/272), ImageDescription (270),
+// DateTimeOriginal/DateTimeDigitized/DateTime (36867/36868/306), plus embedded XMP
+// MWG RegionList face boxes and PersonInImage tags.
+
+pub struct ExifMeta {
+    pub orientation: u16 = 1u16
+    pub make: str = ""
+    pub model: str = ""
+    pub description: str = ""
+    pub date_original: str = ""
+    pub date_created: str = ""
+    pub date_modify: str = ""
+    pub xmp_tags: Vec<PhotoTag> = []
+}
+
+pub fn ExifMeta.has_camera(m: ExifMeta) -> bool {
+    !m.make.trim().is_empty() || !m.model.trim().is_empty()
+}
+
+pub fn ExifMeta.best_date(m: ExifMeta) -> str {
+    if !m.date_original.trim().is_empty() { return m.date_original.trim() }
+    if !m.date_created.trim().is_empty() { return m.date_created.trim() }
+    m.date_modify.trim()
+}
+
+pub fn exif_cw_degrees(orientation: u16) -> i64 {
+    match orientation {
+        3u16 => 180,
+        6u16 => 90,
+        8u16 => 270,
+        _ => 0,
+    }
+}
+
+priv fn read_u16_e(b: [u8], at: u64, le: bool) -> u16 {
+    if at + 2 > b.len() { return 0u16 }
+    if le {
+        b[at].to_u16() | (b[at + 1].to_u16() << 8)
+    } else {
+        (b[at].to_u16() << 8) | b[at + 1].to_u16()
+    }
+}
+
+priv fn read_u32_e(b: [u8], at: u64, le: bool) -> u32 {
+    if at + 4 > b.len() { return 0u32 }
+    if le {
+        b[at].to_u32()
+            | (b[at + 1].to_u32() << 8)
+            | (b[at + 2].to_u32() << 16)
+            | (b[at + 3].to_u32() << 24)
+    } else {
+        (b[at].to_u32() << 24)
+            | (b[at + 1].to_u32() << 16)
+            | (b[at + 2].to_u32() << 8)
+            | b[at + 3].to_u32()
+    }
+}
+
+priv fn read_tiff_ascii(tiff: [u8], val_off_pos: u64, count: u64, le: bool) -> str {
+    if count == 0 { return "" }
+    let start: u64 = if count <= 4 {
+        val_off_pos
+    } else {
+        read_u32_e(tiff, val_off_pos, le).to_u64()
+    }
+    if start >= tiff.len() { return "" }
+    let end = std.num.min(start + count, tiff.len())
+    let actual_end = end
+    while actual_end > start && tiff[actual_end - 1] == 0u8 {
+        actual_end -= 1
+    }
+    std.text.from_utf8_lossy(tiff[start..actual_end]).trim()
+}
+
+priv fn parse_tiff_ifd(tiff: [u8], ifd_off: u64, le: bool, mut meta: ExifMeta, depth: u64) {
+    if depth > 3 || ifd_off + 2 > tiff.len() { return }
+    let count = read_u16_e(tiff, ifd_off, le).to_u64()
+    let pos = ifd_off + 2
+    for _ in 0..count {
+        if pos + 12 > tiff.len() { break }
+        let tag = read_u16_e(tiff, pos, le)
+        let typ = read_u16_e(tiff, pos + 2, le)
+        let cnt = read_u32_e(tiff, pos + 4, le).to_u64()
+        let val_pos = pos + 8
+        if tag == 274u16 && typ == 3u16 && cnt >= 1 {
+            let v = read_u16_e(tiff, val_pos, le)
+            if v >= 1u16 && v <= 8u16 { meta.orientation = v }
+        } else if tag == 271u16 && typ == 2u16 {
+            let s = read_tiff_ascii(tiff, val_pos, cnt, le)
+            if !s.is_empty() { meta.make = s }
+        } else if tag == 272u16 && typ == 2u16 {
+            let s = read_tiff_ascii(tiff, val_pos, cnt, le)
+            if !s.is_empty() { meta.model = s }
+        } else if tag == 270u16 && typ == 2u16 {
+            let s = read_tiff_ascii(tiff, val_pos, cnt, le)
+            if !s.is_empty() { meta.description = s }
+        } else if tag == 306u16 && typ == 2u16 {
+            let s = read_tiff_ascii(tiff, val_pos, cnt, le)
+            if !s.is_empty() { meta.date_modify = s }
+        } else if tag == 36867u16 && typ == 2u16 {
+            let s = read_tiff_ascii(tiff, val_pos, cnt, le)
+            if !s.is_empty() { meta.date_original = s }
+        } else if tag == 36868u16 && typ == 2u16 {
+            let s = read_tiff_ascii(tiff, val_pos, cnt, le)
+            if !s.is_empty() { meta.date_created = s }
+        } else if tag == 34665u16 && (typ == 4u16 || typ == 3u16) {
+            let sub_off = read_u32_e(tiff, val_pos, le).to_u64()
+            parse_tiff_ifd(tiff, sub_off, le, mut meta, depth + 1)
+        }
+        pos += 12
+    }
+}
+
+priv fn parse_tiff_blob(tiff: [u8], mut meta: ExifMeta) {
+    if tiff.len() < 8 { return }
+    let le = if tiff[0] == 'I' && tiff[1] == 'I' {
+        true
+    } else if tiff[0] == 'M' && tiff[1] == 'M' {
+        false
+    } else {
+        return
+    }
+    let magic = read_u16_e(tiff, 2, le)
+    if magic != 42u16 { return }
+    let ifd0 = read_u32_e(tiff, 4, le).to_u64()
+    parse_tiff_ifd(tiff, ifd0, le, mut meta, 0)
+}
+
+priv fn parse_xmp_chunk(xmp: str, mut meta: ExifMeta) {
+    // Parse MWG RegionList items: mwg-rs:Name="..." stArea:x="..." stArea:y="..." stArea:w="..." stArea:h="..."
+    // Also handle element form <mwg-rs:Name>...</mwg-rs:Name> and <Iptc4xmpExt:PersonInImage>
+    let seen_names: Set<str> = Set.new()
+    let at: u64 = 0
+    while at < xmp.len() {
+        let found = (try xmp.find_from("mwg-rs:Name", at)).ok()
+        let .Some(pos) = found else { break }
+        // Bound region block loosely around this occurrence
+        let blk_start = if pos > 400 { pos - 400 } else { 0 }
+        let blk_end = std.num.min(pos + 600, xmp.len())
+        let seg = xmp[blk_start..blk_end]
+        let name = extract_xmp_val(xmp, pos, "mwg-rs:Name")
+        if !name.is_empty() {
+            let x_opt = extract_xmp_f64(seg, "stArea:x")
+            let y_opt = extract_xmp_f64(seg, "stArea:y")
+            let w_opt = extract_xmp_f64(seg, "stArea:w")
+            let h_opt = extract_xmp_f64(seg, "stArea:h")
+            let tag = PhotoTag { name: name.clone(), source: "photo metadata" }
+            if x_opt is .Some(cx) && y_opt is .Some(cy) && w_opt is .Some(bw) && h_opt is .Some(bh) {
+                if bw > 0.0 && bh > 0.0 {
+                    tag.has_box = true
+                    tag.box_coords = [cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5]
+                    tag.box_units = "fraction"
+                }
+            }
+            seen_names.insert(norm_key(name))
+            meta.xmp_tags.push(move tag)
+        }
+        at = pos + 11
+    }
+
+    // Also scan dc:description if meta.description is empty
+    if meta.description.is_empty() {
+        if (try xmp.find("dc:description")).ok() is .Some(dpos) {
+            if (try xmp.find_from("<rdf:li", dpos)).ok() is .Some(li) {
+                if (try xmp.find_from(">", li)).ok() is .Some(gt) {
+                    if (try xmp.find_from("</rdf:li>", gt)).ok() is .Some(end_li) {
+                        let desc = xmp[(gt + 1)..end_li].trim()
+                        if !desc.is_empty() && ascii_lower(desc) != "default" && ascii_lower(desc) != "untitled" {
+                            meta.description = desc
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Scan PersonInImage entries
+    let pat: u64 = 0
+    while pat < xmp.len() {
+        let found = (try xmp.find_from("PersonInImage>", pat)).ok()
+        let .Some(ppos) = found else { break }
+        let close = (try xmp.find_from("PersonInImage>", ppos + 14)).ok()
+        let end_p = close ?? std.num.min(ppos + 1000, xmp.len())
+        let inner = xmp[(ppos + 14)..end_p]
+        let li_at: u64 = 0
+        while li_at < inner.len() {
+            let li = (try inner.find_from("<rdf:li", li_at)).ok()
+            let .Some(lp) = li else { break }
+            let gt = (try inner.find_from(">", lp)).ok()
+            let .Some(g) = gt else { break }
+            let cl = (try inner.find_from("</rdf:li>", g)).ok()
+            let .Some(c) = cl else { break }
+            let nm = inner[(g + 1)..c].trim()
+            if !nm.is_empty() && !seen_names.contains(norm_key(nm)) {
+                seen_names.insert(norm_key(nm))
+                meta.xmp_tags.push(PhotoTag { name: nm, source: "photo metadata" })
+            }
+            li_at = c + 9
+        }
+        pat = end_p + 14
+    }
+}
+
+priv fn extract_xmp_val(s: str, pos: u64, attr: str) -> str {
+    let i = pos + attr.len()
+    if i >= s.len() { return "" }
+    if s.byte(i) == '=' && i + 1 < s.len() {
+        let q = s.byte(i + 1)
+        if q == '"' || q == '\'' {
+            let start = i + 2
+            let j = start
+            while j < s.len() && s.byte(j) != q { j += 1 }
+            return s[start..j].trim()
+        }
+    } else if s.byte(i) == '>' {
+        let start = i + 1
+        let end = (try s.find_from("<", start)).ok() ?? start
+        return s[start..end].trim()
+    }
+    ""
+}
+
+priv fn extract_xmp_f64(seg: str, attr: str) -> Option<f64> {
+    let pos = (try seg.find(attr)).ok()?
+    let v = extract_xmp_val(seg, pos, attr)
+    if v.is_empty() { return .None }
+    (try std.num.parse_f64(v)).ok()
+}
+
+/// Inspect raw image file bytes (JPEG, TIFF, PNG, WebP) and extract EXIF & XMP metadata.
+pub fn parse_exif_meta(bytes: [u8]) -> ExifMeta {
+    let meta = ExifMeta {}
+    if bytes.len() < 4 { return meta }
+
+    // Direct TIFF
+    if (bytes[0] == 'I' && bytes[1] == 'I' && bytes[2] == 42u8 && bytes[3] == 0u8)
+        || (bytes[0] == 'M' && bytes[1] == 'M' && bytes[2] == 0u8 && bytes[3] == 42u8) {
+        parse_tiff_blob(bytes, mut meta)
+        return meta
+    }
+
+    // JPEG APP1 markers
+    if bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 {
+        let pos: u64 = 2
+        while pos + 4 <= bytes.len() {
+            if bytes[pos] != 0xFFu8 { break }
+            while pos < bytes.len() && bytes[pos] == 0xFFu8 { pos += 1 }
+            if pos >= bytes.len() { break }
+            let marker = bytes[pos]
+            pos += 1
+            if marker == 0xDAu8 || marker == 0xD9u8 { break }
+            if marker >= 0xD0u8 && marker <= 0xD8u8 { continue }
+            if pos + 2 > bytes.len() { break }
+            let seg_len = ((bytes[pos].to_u64() << 8) | bytes[pos + 1].to_u64())
+            if seg_len < 2 || pos + seg_len > bytes.len() { break }
+            let payload = bytes[(pos + 2)..(pos + seg_len)]
+            if marker == 0xE1u8 {
+                if payload.len() >= 6
+                    && payload[0] == 'E' && payload[1] == 'x' && payload[2] == 'i'
+                    && payload[3] == 'f' && payload[4] == 0u8 && payload[5] == 0u8 {
+                    parse_tiff_blob(payload[6..], mut meta)
+                } else if payload.len() > 29 {
+                    let head = std.text.from_utf8_lossy(payload[0..29])
+                    if head.starts_with("http://ns.adobe.com/xap/1.0/") {
+                        let xmp = std.text.from_utf8_lossy(payload[29..])
+                        parse_xmp_chunk(xmp, mut meta)
+                    }
+                }
+            }
+            pos += seg_len
+        }
+        return meta
+    }
+
+    // PNG eXIf chunk
+    if bytes.len() >= 8 && bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' {
+        let pos: u64 = 8
+        while pos + 12 <= bytes.len() {
+            let clen = read_u32_e(bytes, pos, false).to_u64()
+            if pos + 12 + clen > bytes.len() { break }
+            if bytes[pos + 4] == 'e' && bytes[pos + 5] == 'X' && bytes[pos + 6] == 'I' && bytes[pos + 7] == 'f' {
+                parse_tiff_blob(bytes[(pos + 8)..(pos + 8 + clen)], mut meta)
+            }
+            pos += 12 + clen
+        }
+        return meta
+    }
+
+    // WebP RIFF EXIF / XMP chunks
+    if bytes.len() >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+        && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P' {
+        let pos: u64 = 12
+        while pos + 8 <= bytes.len() {
+            let clen = read_u32_e(bytes, pos + 4, true).to_u64()
+            if pos + 8 + clen > bytes.len() { break }
+            if bytes[pos] == 'E' && bytes[pos + 1] == 'X' && bytes[pos + 2] == 'I' && bytes[pos + 3] == 'F' {
+                let p = bytes[(pos + 8)..(pos + 8 + clen)]
+                if p.len() >= 6 && p[0] == 'E' && p[1] == 'x' && p[2] == 'i' && p[3] == 'f' {
+                    parse_tiff_blob(p[6..], mut meta)
+                } else {
+                    parse_tiff_blob(p, mut meta)
+                }
+            } else if bytes[pos] == 'X' && bytes[pos + 1] == 'M' && bytes[pos + 2] == 'P' && bytes[pos + 3] == ' ' {
+                let xmp = std.text.from_utf8_lossy(bytes[(pos + 8)..(pos + 8 + clen)])
+                parse_xmp_chunk(xmp, mut meta)
+            }
+            let padded = clen + (clen & 1)
+            pos += 8 + padded
+        }
+    }
+
+    meta
+}
+
+/// Apply EXIF orientation (1..8) to a straight RGBA8 `image.Image` (matching Pillow's `ImageOps.exif_transpose`).
+pub fn exif_transpose_image(move img: image.Image, orientation: u16) -> image.Image {
+    if orientation <= 1u16 || orientation > 8u16 { return img }
+    let sw = img.w.to_u64()
+    let sh = img.h.to_u64()
+    let swaps = orientation >= 5u16
+    let dw = if swaps { sh } else { sw }
+    let dh = if swaps { sw } else { sh }
+    let out = Vec.filled<u8>(dw * dh * 4, 0u8)
+    for y in 0..sh {
+        for x in 0..sw {
+            let (nx, ny): (u64, u64) = match orientation {
+                2u16 => (sw - 1 - x, y),
+                3u16 => (sw - 1 - x, sh - 1 - y),
+                4u16 => (x, sh - 1 - y),
+                5u16 => (y, x),
+                6u16 => (sh - 1 - y, x),
+                7u16 => (sh - 1 - y, sw - 1 - x),
+                8u16 => (y, sw - 1 - x),
+                _ => (x, y),
+            }
+            let si = (y * sw + x) * 4
+            let di = (ny * dw + nx) * 4
+            out[di] = img.pixels[si]
+            out[di + 1] = img.pixels[si + 1]
+            out[di + 2] = img.pixels[si + 2]
+            out[di + 3] = img.pixels[si + 3]
+        }
+    }
+    image.Image { w: dw.to_u32(), h: dh.to_u32(), pixels: move out }
+}
+
+/// Rotate an RGBA8 image clockwise by 0, 90, 180, or 270 degrees.
+pub fn rotate_cw_image(move img: image.Image, cw_degrees: i64) -> image.Image {
+    let deg = ((cw_degrees % 360) + 360) % 360
+    match deg {
+        90 => exif_transpose_image(move img, 6u16),
+        180 => exif_transpose_image(move img, 3u16),
+        270 => exif_transpose_image(move img, 8u16),
+        _ => img,
+    }
+}
+
+/// Decode an image from raw bytes and apply EXIF orientation transpose.
+pub fn decode_upright_image(bytes: [u8]) -> image.Image fails { Error } {
+    let meta = parse_exif_meta(bytes)
+    let caps = image.Caps { max_pixels: 120_000_000, max_chunks: 1_000_000 }
+    let img = image.decode(bytes, caps) catch { e => fail img_err(e) }
+    exif_transpose_image(move img, meta.orientation)
+}
+
+/// Read upright dimensions `(w, h)` and whether orientation is upright (`1`) without decoding full pixels.
+pub fn probe_image_dimensions(bytes: [u8]) -> Option<(u32, u32, u16)> {
+    let meta = parse_exif_meta(bytes)
+    let caps = image.Caps { max_pixels: 200_000_000, max_chunks: 1_000_000 }
+    let hdr = (try image.inspect(bytes, caps)).ok()?
+    if meta.orientation >= 5u16 && meta.orientation <= 8u16 {
+        .Some((hdr.h, hdr.w, meta.orientation))
+    } else {
+        .Some((hdr.w, hdr.h, meta.orientation))
+    }
+}

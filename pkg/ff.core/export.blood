@@ -1,0 +1,151 @@
+namespace ff.core
+
+// Export per-person hard-linked photo folders (`_by_person/`) and `people_in_photos.csv`
+// (parity with `export.py`).
+
+pub fn safe_folder_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == ':' || b == '\\' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let s = (out.to_str() ?? "").trim()
+    if s.is_empty() { "Unnamed" } else { s }
+}
+
+pub fn push_csv_field(mut out: std.bytes.Bytes, field: str) {
+    let needs_quote = field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r")
+    if !needs_quote {
+        out.push_str(field)
+        return
+    }
+    out.push_byte('"')
+    for i in 0..field.len() {
+        let b = field.byte(i)
+        if b == '"' { out.push_byte('"') }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+}
+
+pub struct ExportReport {
+    pub out_dir: str
+    pub people_dirs: u64
+    pub photos_written: u64
+    pub csv_path: str
+}
+
+/// Build `<library>/_by_person/<Name>/` hard links (fallback copy) and `people_in_photos.csv`.
+pub fn export_by_person(
+    cfg: AppConfig,
+    photos: [PhotoRecord],
+    faces: [FaceRecord],
+    labels: LabelsDoc,
+) -> ExportReport needs { std.sys.Fs } fails { Error } {
+    let out_dir = std.path.join(cfg.library, "_by_person")
+    let sentinel = std.path.join(out_dir, ".made-by-export-py")
+    if (std.sys.Fs.exists(out_dir) catch { std.sys.IoError { .. } => false }) {
+        if !(std.sys.Fs.exists(sentinel) catch { std.sys.IoError { .. } => false }) {
+            fail .Conflict { message: "$out_dir already exists and wasn't created by export; remove it first." }
+        }
+        std.sys.Fs.remove_tree(out_dir) catch { e => fail io_err(e) }
+    }
+    std.sys.Fs.make_dir_all(out_dir) catch { e => fail io_err(e) }
+    std.sys.Fs.write(sentinel, []) catch { e => fail io_err(e) }
+
+    // Group faces by photo
+    let by_photo: Map<str, Vec<FaceRecord>> = Map.new()
+    for f in faces {
+        let v = by_photo.get_cloned(f.photo) ?? []
+        v.push(f.clone())
+        by_photo.insert(f.photo.clone(), move v)
+    }
+
+    let people_photos: Map<str, Set<str>> = Map.new()
+    let csv_buf = std.bytes.Bytes.new()
+    csv_buf.push_str("photo,people_left_to_right,unnamed_faces,caption\r\n")
+
+    for photo in photos {
+        let pfaces = by_photo.get_cloned(photo.path) ?? []
+        pfaces.sort_by { a, b =>
+            let ma = (a.bbox[0] + a.bbox[2]) * 0.5
+            let mb = (b.bbox[0] + b.bbox[2]) * 0.5
+            if ma < mb { .Less } else if ma > mb { .Greater } else { a.id.cmp(b.id) }
+        }
+        let named: Vec<str> = []
+        let named_seen: Set<str> = Set.new()
+        let unnamed: u64 = 0
+        for f in pfaces {
+            let k = "${f.id}"
+            if labels.names.get_view(k) is .Some(lbl) {
+                let name = lbl.to_owned()
+                if name == "_ignore" { continue }
+                if !name.is_empty() {
+                    if !named_seen.contains(name) {
+                        named_seen.insert(name.clone())
+                        named.push(name.clone())
+                    }
+                    let ps = people_photos.get_cloned(name) ?? Set.new()
+                    ps.insert(photo.path.clone())
+                    people_photos.insert(move name, move ps)
+                }
+            } else if f.score >= 0.6 && f.size >= 40.0 {
+                unnamed += 1
+            }
+        }
+        if unnamed > 0 && named.is_empty() {
+            let ps = people_photos.get_cloned("_Needs names") ?? Set.new()
+            ps.insert(photo.path.clone())
+            people_photos.insert("_Needs names", move ps)
+        }
+
+        push_csv_field(mut csv_buf, photo.path)
+        csv_buf.push_byte(',')
+        push_csv_field(mut csv_buf, std.text.join(named, ", "))
+        csv_buf.push_byte(',')
+        csv_buf.push_u64(unnamed)
+        csv_buf.push_byte(',')
+        push_csv_field(mut csv_buf, photo.caption)
+        csv_buf.push_str("\r\n")
+    }
+
+    let person_keys: Vec<str> = []
+    for k in people_photos.keys_view() { person_keys.push(k.clone()) }
+    person_keys.sort()
+
+    for name in person_keys {
+        let .Some(pset) = people_photos.get_view(name) else { continue }
+        let pdir = std.path.join(out_dir, safe_folder_name(name))
+        std.sys.Fs.make_dir_all(pdir) catch { e => fail io_err(e) }
+        for rel in pset.items_view() {
+            let .Some(src) = (try safe_abspath(cfg.library, rel)).ok() else { continue }
+            if !(std.sys.Fs.exists(src) catch { std.sys.IoError { .. } => false }) { continue }
+            let flat = rel.replace("/", " - ")
+            let dst = std.path.join(pdir, flat)
+            let linked = try {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dst))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !linked {
+                let bytes = std.sys.Fs.read(src) catch { e => fail io_err(e) }
+                std.sys.Fs.write(dst, bytes) catch { e => fail io_err(e) }
+            }
+        }
+    }
+
+    let csv_path = std.path.join(out_dir, "people_in_photos.csv")
+    std.sys.Fs.write_atomic(csv_path, csv_buf.view_of()) catch { e => fail io_err(e) }
+
+    ExportReport {
+        out_dir,
+        people_dirs: person_keys.len(),
+        photos_written: photos.len(),
+        csv_path,
+    }
+}

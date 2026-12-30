@@ -1,0 +1,928 @@
+namespace ff.ml
+
+// Photo dating (caption parser, Bayesian split-normal face age + birth-year model,
+// quadratic-OLS colourfulness print heuristic & decade prior, timeline grouping),
+// inverted-prefix search index, Home overview metrics, and Imports batch overview
+// (parity with `api_dates.py`, `api_search.py`, `api_home.py`, `api_imports.py`).
+
+pub const FIRST_PHOTO_YEAR: i64 = 1839
+
+// Empirical decade table: (year, P(bw), P(mid), P(colour))
+const COLOUR_YEARS: [f64; 10] = [1880.0, 1935.0, 1945.0, 1955.0, 1965.0, 1975.0, 1985.0, 1995.0, 2005.0, 2015.0]
+const COLOUR_BW: [f64; 10]    = [0.93, 0.88, 0.88, 0.82, 0.55, 0.25, 0.17, 0.13, 0.10, 0.06]
+const COLOUR_MID: [f64; 10]   = [0.05, 0.07, 0.06, 0.08, 0.18, 0.20, 0.09, 0.05, 0.06, 0.07]
+const COLOUR_CLR: [f64; 10]   = [0.02, 0.05, 0.06, 0.10, 0.27, 0.55, 0.74, 0.82, 0.84, 0.87]
+
+priv fn interp_table(xs: [f64; 10], ys: [f64; 10], x: f64) -> f64 {
+    if x <= xs[0] { return ys[0] }
+    if x >= xs[9] { return ys[9] }
+    for i in 0..9 {
+        if x >= xs[i] && x <= xs[i + 1] {
+            let t = (x - xs[i]) / (xs[i + 1] - xs[i])
+            return ys[i] + t * (ys[i + 1] - ys[i])
+        }
+    }
+    ys[9]
+}
+
+/// Measure print colourfulness after removing sepia/yellowing quadratic brightness trend (parity with `api_dates.colourfulness`).
+/// Returns `(score, class)` where class is `"colour"` (>=26), `"bw"` (<12), or `"mid"`.
+pub fn image_colourfulness(img: image.Image) -> (f64, str) {
+    let small = if img.w > 128u32 || img.h > 128u32 {
+        let wf = img.w.to_f64(); let hf = img.h.to_f64()
+        let sc = std.num.min(128.0 / wf, 128.0 / hf)
+        let nw = std.num.max(1, std.f64.round(wf * sc).to_i64()).to_u32()
+        let nh = std.num.max(1, std.f64.round(hf * sc).to_i64()).to_u32()
+        (try image.resample(img, nw, nh, .Bilinear)).ok() ?? img
+    } else {
+        img
+    }
+
+    let w = small.w.to_u64()
+    let h = small.h.to_u64()
+    let x0 = w / 10; let x1 = w - x0
+    let y0 = h / 10; let y1 = h - y0
+
+    let lums: Vec<f64> = []
+    let rgs: Vec<f64> = []
+    let ybs: Vec<f64> = []
+
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let off = (y * w + x) * 4
+            let r = small.pixels[off].to_f64()
+            let g = small.pixels[off + 1].to_f64()
+            let b = small.pixels[off + 2].to_f64()
+            let lum = (r + g + b) / 3.0
+            if lum > 25.0 && lum < 235.0 {
+                lums.push(lum / 255.0)
+                rgs.push(r - g)
+                ybs.push(0.5 * (r + g) - b)
+            }
+        }
+    }
+    if lums.len() < 200 { return (0.0, "bw") }
+
+    // Normal equations X^T X for [1, t, t^2]
+    let s0 = lums.len().to_f64()
+    let s1 = 0.0; let s2 = 0.0; let s3 = 0.0; let s4 = 0.0
+    let b_rg0 = 0.0; let b_rg1 = 0.0; let b_rg2 = 0.0
+    let b_yb0 = 0.0; let b_yb1 = 0.0; let b_yb2 = 0.0
+    for i in 0..lums.len() {
+        let t = lums[i]
+        let t2 = t * t
+        s1 += t; s2 += t2; s3 += t2 * t; s4 += t2 * t2
+        let rg = rgs[i]; let yb = ybs[i]
+        b_rg0 += rg; b_rg1 += rg * t; b_rg2 += rg * t2
+        b_yb0 += yb; b_yb1 += yb * t; b_yb2 += yb * t2
+    }
+    let mat1: [[f64; 3]; 3] = [[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]]
+    let rhs1: [f64; 3] = [b_rg0, b_rg1, b_rg2]
+    let c_rg = solve_3x3(mut mat1, mut rhs1) ?? [0.0, 0.0, 0.0]
+    let mat2: [[f64; 3]; 3] = [[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]]
+    let rhs2: [f64; 3] = [b_yb0, b_yb1, b_yb2]
+    let c_yb = solve_3x3(mut mat2, mut rhs2) ?? [0.0, 0.0, 0.0]
+
+    let mags = Vec.with_capacity<f64>(lums.len())
+    for i in 0..lums.len() {
+        let t = lums[i]; let t2 = t * t
+        let res1 = rgs[i] - (c_rg[0] + c_rg[1] * t + c_rg[2] * t2)
+        let res2 = ybs[i] - (c_yb[0] + c_yb[1] * t + c_yb[2] * t2)
+        mags.push(std.f64.sqrt(res1 * res1 + res2 * res2))
+    }
+    mags.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let p90_idx = std.num.min(mags.len() - 1, (mags.len().to_f64() * 0.9).to_u64())
+    let score = ff.core.round_dec(mags[p90_idx], 1)
+    let cls = if score >= 26.0 { "colour" } else if score < 12.0 { "bw" } else { "mid" }
+    (score, cls)
+}
+
+/// Extract the first 4-digit year in `[min_year, max_year]` from text (parity with `api_dates.year_in`).
+pub fn extract_year_in(text: str, min_year: i64, max_year: i64) -> Option<i64> {
+    let n = text.len()
+    if n < 4 { return .None }
+    for i in 0..(n - 3) {
+        let prev_d = i > 0 && text.byte(i - 1) >= '0' && text.byte(i - 1) <= '9'
+        let next_d = i + 4 < n && text.byte(i + 4) >= '0' && text.byte(i + 4) <= '9'
+        if prev_d || next_d { continue }
+        let d0 = text.byte(i); let d1 = text.byte(i + 1)
+        let d2 = text.byte(i + 2); let d3 = text.byte(i + 3)
+        if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' || d3 < '0' || d3 > '9' {
+            continue
+        }
+        let y = (d0 - '0').to_i64() * 1000
+            + (d1 - '0').to_i64() * 100
+            + (d2 - '0').to_i64() * 10
+            + (d3 - '0').to_i64()
+        if y >= min_year && y <= max_year { return .Some(y) }
+    }
+    .None
+}
+
+pub struct CaptionYearHit {
+    pub year: i64
+    pub low: i64
+    pub high: i64
+    pub kind: str   // "exact" | "about" | "range" | "decade"
+    pub snippet: str
+}
+
+/// Parse explicit years, decades (`1950s`), circa (`about 1940`), and short ranges (`1952-1955`) from captions.
+pub fn parse_caption_years(caption: str, now_year: i64) -> Vec<CaptionYearHit> {
+    let lower = ff.core.ascii_lower(caption)
+    // Skip bare camera/screenshot filenames
+    if lower.starts_with("screenshot ") || lower.starts_with("img_") || lower.starts_with("dsc_") || lower.starts_with("dscn") {
+        return []
+    }
+    let out: Vec<CaptionYearHit> = []
+    let n = caption.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let prev_d = i > 0 && caption.byte(i - 1) >= '0' && caption.byte(i - 1) <= '9'
+        if prev_d { i += 1; continue }
+        let d0 = caption.byte(i); let d1 = caption.byte(i + 1)
+        let d2 = caption.byte(i + 2); let d3 = caption.byte(i + 3)
+        let is_4d = d0 >= '0' && d0 <= '9' && d1 >= '0' && d1 <= '9' && d2 >= '0' && d2 <= '9' && d3 >= '0' && d3 <= '9'
+        if !is_4d { i += 1; continue }
+        let next_d = i + 4 < n && caption.byte(i + 4) >= '0' && caption.byte(i + 4) <= '9'
+        if next_d { i += 4; continue }
+
+        let y = (d0 - '0').to_i64() * 1000 + (d1 - '0').to_i64() * 100 + (d2 - '0').to_i64() * 10 + (d3 - '0').to_i64()
+        if y < FIRST_PHOTO_YEAR || y > now_year { i += 4; continue }
+
+        // Check prefix context for life events (`born`, `died`, `b.`, `d.`)
+        let pref_start = if i > 16 { i - 16 } else { 0 }
+        let pref = ff.core.ascii_lower(caption[pref_start..i].clone())
+        if pref.ends_with("born ") || pref.ends_with("died ") || pref.ends_with("b. ") || pref.ends_with("d. ")
+            || pref.ends_with("buried ") || pref.ends_with("deceased ") {
+            i += 4
+            continue
+        }
+
+        // Check decade suffix (`1950s` / `1950's`)
+        let is_decade = (y % 10 == 0) && (
+            (i + 5 <= n && (caption.byte(i + 4) == 's' || caption.byte(i + 4) == 'S'))
+            || (i + 6 <= n && caption.byte(i + 4) == '\'' && (caption.byte(i + 5) == 's' || caption.byte(i + 5) == 'S'))
+        )
+        if is_decade {
+            let (off_lo, off_hi): (i64, i64) = if pref.ends_with("early ") { (0, 3) }
+                else if pref.ends_with("mid ") || pref.ends_with("mid-") { (3, 7) }
+                else if pref.ends_with("late ") { (6, 9) }
+                else { (0, 9) }
+            let lo = std.num.clamp(y + off_lo, FIRST_PHOTO_YEAR, now_year)
+            let hi = std.num.clamp(y + off_hi, FIRST_PHOTO_YEAR, now_year)
+            let mid = (lo + hi) / 2
+            out.push(CaptionYearHit { year: mid, low: lo, high: hi, kind: "decade", snippet: "${y}s" })
+            i += 5
+            continue
+        }
+
+        // Check range `YYYY-YYYY` (skip lifespan > 6 years completely)
+        if i + 9 <= n && (caption.byte(i + 4) == '-' || caption.byte(i + 4) == '/') {
+            let e0 = caption.byte(i + 5); let e1 = caption.byte(i + 6)
+            let e2 = caption.byte(i + 7); let e3 = caption.byte(i + 8)
+            if e0 >= '0' && e0 <= '9' && e1 >= '0' && e1 <= '9' && e2 >= '0' && e2 <= '9' && e3 >= '0' && e3 <= '9' {
+                let y2 = (e0 - '0').to_i64() * 1000 + (e1 - '0').to_i64() * 100 + (e2 - '0').to_i64() * 10 + (e3 - '0').to_i64()
+                if y2 > y && y2 <= now_year {
+                    if y2 - y <= 6 {
+                        out.push(CaptionYearHit { year: (y + y2) / 2, low: y, high: y2, kind: "range", snippet: "$y-$y2" })
+                    }
+                    // Either consumed as valid range OR blanked as lifespan > 6y
+                    i += 9
+                    continue
+                }
+            }
+        }
+
+        let is_circa = pref.ends_with("about ") || pref.ends_with("circa ") || pref.ends_with("abt ")
+            || pref.ends_with("abt. ") || pref.ends_with("c. ") || pref.ends_with("ca. ") || pref.ends_with("around ")
+        let is_q = i + 4 < n && caption.byte(i + 4) == '?'
+        if is_circa {
+            let lo = std.num.max(FIRST_PHOTO_YEAR, y - 3)
+            let hi = std.num.min(now_year, y + 3)
+            out.push(CaptionYearHit { year: y, low: lo, high: hi, kind: "about", snippet: "about $y" })
+        } else if is_q {
+            let lo = std.num.max(FIRST_PHOTO_YEAR, y - 2)
+            let hi = std.num.min(now_year, y + 2)
+            out.push(CaptionYearHit { year: y, low: lo, high: hi, kind: "about", snippet: "$y?" })
+        } else {
+            out.push(CaptionYearHit { year: y, low: y, high: y, kind: "exact", snippet: "$y" })
+        }
+        i += 4
+    }
+    out
+}
+
+pub struct FaceAgeObs {
+    pub name: str
+    pub born: i64
+    pub died: Option<i64>
+    pub age: f64
+    pub clear: bool
+    pub weight: f64
+}
+
+pub struct PhotoDateEstimate {
+    pub path: str
+    pub dated: bool
+    pub year: i64 = 0
+    pub low: i64 = 0
+    pub high: i64 = 0
+    pub rough: bool = false
+    pub source: str = ""       // "your date" | "file date" | "caption" | "estimated" | ""
+    pub label: str = ""
+    pub confidence: str = ""   // "high" | "medium" | "low" | ""
+    pub disagree: bool = false
+    pub conflict: bool = false
+    pub needs_born: Vec<str> = []
+}
+
+/// Bayesian split-normal + adult upper-tail + colour-prior posterior for one photo (parity with `api_dates.face_estimate`).
+pub fn bayesian_face_date_estimate(
+    observations: [FaceAgeObs],
+    floor_year: i64,
+    now_year: i64,
+    colour_class: str, // "bw" | "mid" | "colour" | ""
+) -> Option<(i64, i64, i64, bool, bool)> {
+    if observations.is_empty() { return .None }
+    let lo_year = std.num.min(std.num.max(FIRST_PHOTO_YEAR, floor_year), now_year)
+    if lo_year > now_year { return .None }
+    let span = (now_year - lo_year + 1).to_u64()
+    let logp = Vec.filled<f64>(span, 0.0)
+    let used_bounds: Vec<(f64, f64)> = []
+    let inv_sqrt_2pi = 0.3989422804014327
+
+    for obs in observations {
+        let sd = 1.5 + 0.15 * obs.age
+        let sl = sd
+        let sh = if obs.age <= 16.0 {
+            sd
+        } else {
+            (std.num.max(obs.age + 1.645 * sd, 1.6 * obs.age) - obs.age) / 1.645
+        }
+        let e = obs.born.to_f64() + obs.age
+        let end = match obs.died {
+            .Some(d) => std.num.min(d + 1, now_year).to_f64(),
+            .None => now_year.to_f64(),
+        }
+        let lo_i = std.num.max(e - 1.645 * sl, obs.born.to_f64())
+        let hi_i = if obs.age > 16.0 { end } else { std.num.min(e + 1.645 * sh, end) }
+        if lo_i > end || hi_i < std.num.max(obs.born.to_f64(), lo_year.to_f64()) { continue }
+        used_bounds.push((lo_i, hi_i))
+
+        let norm_const = 2.0 * inv_sqrt_2pi / (sl + sh)
+        let alpha_older = if obs.age > 16.0 {
+            (if obs.clear { 0.35 } else { 0.50 }) * std.num.clamp((65.0 - obs.age) / 20.0, 0.2, 1.0)
+        } else { 0.0 }
+        let unif_den = std.num.max(end - lo_i + 1.0, 1.0)
+        let eps_term = 0.03 / span.to_f64()
+
+        for idx in 0..span {
+            let y = (lo_year + idx.to_i64()).to_f64()
+            let pdf = if y >= obs.born.to_f64() && y <= end {
+                let z = if y < e { (y - e) / sl } else { (y - e) / sh }
+                let split = norm_const * std.f64.exp(-0.5 * z * z)
+                if obs.age > 16.0 {
+                    let tail = if y >= lo_i && y <= end { 1.0 / unif_den } else { 0.0 }
+                    (1.0 - alpha_older) * split + alpha_older * tail
+                } else {
+                    split
+                }
+            } else {
+                0.0
+            }
+            let p_y = 0.97 * pdf + eps_term
+            logp[idx] += obs.weight * std.f64.ln(std.num.max(p_y, 1e-300))
+        }
+    }
+
+    if used_bounds.is_empty() { return .None }
+
+    // Add empirical colour/B&W prior with weight 2.5
+    if colour_class == "bw" || colour_class == "mid" || colour_class == "colour" {
+        for idx in 0..span {
+            let y = (lo_year + idx.to_i64()).to_f64()
+            let pc = if colour_class == "bw" {
+                interp_table(COLOUR_YEARS, COLOUR_BW, y)
+            } else if colour_class == "mid" {
+                interp_table(COLOUR_YEARS, COLOUR_MID, y)
+            } else {
+                interp_table(COLOUR_YEARS, COLOUR_CLR, y)
+            }
+            logp[idx] += 2.5 * std.f64.ln(std.num.max(pc, 1e-6))
+        }
+    }
+
+    // Normalize posterior and extract 5%, 50%, 95% quantiles
+    let max_lp = logp[0]
+    for i in 1..span { if logp[i] > max_lp { max_lp = logp[i] } }
+    let probs = Vec.with_capacity<f64>(span)
+    let total = 0.0
+    for i in 0..span {
+        let p = std.f64.exp(logp[i] - max_lp)
+        probs.push(p)
+        total += p
+    }
+    if total <= 0.0 { return .None }
+
+    let q05 = lo_year; let q50 = lo_year; let q95 = lo_year
+    let got05 = false; let got50 = false; let got95 = false
+    let cdf = 0.0
+    for i in 0..span {
+        cdf += probs[i] / total
+        let y = lo_year + i.to_i64()
+        if !got05 && cdf >= 0.05 { q05 = y; got05 = true }
+        if !got50 && cdf >= 0.50 { q50 = y; got50 = true }
+        if !got95 && cdf >= 0.95 { q95 = y; got95 = true }
+    }
+
+    let low = q05
+    let high = q95
+    let disagree = false
+    if used_bounds.len() > 1 {
+        let min_lo = low.to_f64()
+        let max_hi = high.to_f64()
+        for b in used_bounds {
+            if b.1 < low.to_f64() || b.0 > high.to_f64() { disagree = true }
+            if b.0 < min_lo { min_lo = b.0 }
+            if b.1 > max_hi { max_hi = b.1 }
+        }
+        if disagree {
+            low = std.num.max(std.f64.floor(min_lo).to_i64(), lo_year)
+            high = std.num.min(std.f64.ceil(max_hi).to_i64(), now_year)
+        }
+    }
+    let rough = disagree || (high - low > 20)
+    .Some((q50, low, high, rough, disagree))
+}
+
+/// Estimate dates for all photos in the library following `api_dates.py` precedence.
+pub fn estimate_all_photo_dates(
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    attrs: Map<str, ff.core.FaceAttr>,
+    labels: ff.core.LabelsDoc,
+    tree: ff.core.TreeDoc,
+    identities: ff.core.PeopleDoc,
+    media_colour: Map<str, str>,
+    media_camera: Map<str, bool>,
+    now_year: i64,
+) -> Vec<PhotoDateEstimate> {
+    // Merge birth/death years: people.json fallback overridden by tree.json
+    let born_map: Map<str, i64> = Map.new()
+    let died_map: Map<str, i64> = Map.new()
+    for nm in identities.entries.keys_view() {
+        if identities.entries.get_view(nm) is .Some(id) {
+            if extract_year_in(id.fs_birth_date.clone(), FIRST_PHOTO_YEAR - 40, now_year) is .Some(by) {
+                born_map.insert(nm.clone(), by)
+            }
+            if extract_year_in(id.fs_death_date.clone(), FIRST_PHOTO_YEAR - 40, now_year) is .Some(dy) {
+                died_map.insert(nm.clone(), dy)
+            }
+        }
+    }
+    for nm in tree.people.keys_view() {
+        if tree.people.get_view(nm) is .Some(tp) {
+            if extract_year_in(tp.born.clone(), FIRST_PHOTO_YEAR - 40, now_year) is .Some(by) {
+                born_map.insert(nm.clone(), by)
+            }
+            if extract_year_in(tp.died.clone(), FIRST_PHOTO_YEAR - 40, now_year) is .Some(dy) {
+                died_map.insert(nm.clone(), dy)
+            }
+        }
+    }
+
+    let faces_by_photo: Map<str, Vec<ff.core.FaceRecord>> = Map.new()
+    for f in faces {
+        let v = faces_by_photo.get_cloned(f.photo) ?? []
+        v.push(f.clone())
+        faces_by_photo.insert(f.photo.clone(), move v)
+    }
+
+    let out: Vec<PhotoDateEstimate> = []
+    for photo in photos {
+        let pfaces = faces_by_photo.get_cloned(photo.path) ?? []
+
+        // Keep largest face per named person
+        let best_face: Map<str, ff.core.FaceRecord> = Map.new()
+        for f in pfaces {
+            if labels.names.get_view("${f.id}") is .Some(nv) {
+                let nm = nv.to_owned()
+                if nm.is_empty() || nm == "_ignore" { continue }
+                let keep = if best_face.get_view(nm) is .Some(cur) { f.size > cur.size } else { true }
+                if keep { best_face.insert(move nm, f.clone()) }
+            }
+        }
+
+        let floor = FIRST_PHOTO_YEAR
+        let obs: Vec<FaceAgeObs> = []
+        let needs_born: Vec<str> = []
+        for nm in best_face.keys_view() {
+            if born_map.get_cloned(nm) is .Some(by) {
+                if by > floor { floor = by }
+            }
+            let .Some(f) = best_face.get_view(nm) else { continue }
+            if f.size < 60.0 { continue }
+            let .Some(a) = attrs.get_view("${f.id}") else { continue }
+            if !a.has_age || a.age_pending { continue }
+            let .Some(by) = born_map.get_cloned(nm) else {
+                needs_born.push(nm.clone())
+                continue
+            }
+            let w = if a.frontal { 1.0 } else { 0.3 }
+            let clear = a.frontal && a.sharp >= 12.0
+            obs.push(FaceAgeObs {
+                name: nm.clone(),
+                born: by,
+                died: died_map.get_cloned(nm),
+                age: a.age,
+                clear,
+                weight: w,
+            })
+        }
+        needs_born.sort()
+
+        let colour_cls = media_colour.get_cloned(photo.path) ?? ""
+        let is_camera = media_camera.get_cloned(photo.path) ?? false
+        let est_opt = bayesian_face_date_estimate(obs.view_of(), floor, now_year, colour_cls)
+
+        // 1. User date
+        if photo.date_source == "you" {
+            if extract_year_in(photo.date, FIRST_PHOTO_YEAR, now_year) is .Some(y) {
+                out.push(PhotoDateEstimate {
+                    path: photo.path.clone(), dated: true, year: y, low: y, high: y,
+                    source: "your date", label: "$y", confidence: "high",
+                })
+                continue
+            }
+        }
+
+        // File date validation
+        let file_year: Option<i64> = if photo.date_source != "you" {
+            if extract_year_in(photo.date, FIRST_PHOTO_YEAR, now_year) is .Some(sy) {
+                let bad_est = if est_opt is .Some(e) { sy > e.2 + 8 } else { false }
+                let bad_bw = colour_cls == "bw" && sy >= 1995
+                let bad_floor = sy < floor - 1
+                if !bad_est && !bad_bw && !bad_floor { .Some(sy) } else { .None }
+            } else { .None }
+        } else { .None }
+
+        // 2. Camera file date
+        if is_camera {
+            if file_year is .Some(fy) {
+                out.push(PhotoDateEstimate {
+                    path: photo.path.clone(), dated: true, year: fy, low: fy, high: fy,
+                    source: "file date", label: "$fy", confidence: "high",
+                })
+                continue
+            }
+        }
+
+        // 3/4. Caption years
+        let caps_raw = parse_caption_years(photo.caption, now_year)
+        let caps: Vec<CaptionYearHit> = []
+        for c in move caps_raw {
+            if c.high >= floor - 1 { caps.push(move c) }
+        }
+        if !caps.is_empty() {
+            let chosen = caps[0].clone()
+            let conflict = if est_opt is .Some(e) {
+                chosen.year < e.1 - 5 || chosen.year > e.2 + 5
+            } else { false }
+            let rough = chosen.high - chosen.low > 20
+            let conf = if rough { "low" } else if chosen.high - chosen.low <= 4 { "high" } else if chosen.high - chosen.low <= 10 { "medium" } else { "low" }
+            out.push(PhotoDateEstimate {
+                path: photo.path.clone(), dated: true, year: chosen.year, low: chosen.low, high: chosen.high,
+                rough, source: "caption", label: chosen.snippet, confidence: conf, conflict,
+            })
+            continue
+        }
+
+        // 5. Face + colour Bayesian estimate
+        if est_opt is .Some(e) {
+            let (y, lo, hi, rough, disagree) = e
+            let dec_lo = (lo / 10) * 10
+            let dec_hi = (hi / 10) * 10
+            let lbl = if rough {
+                if dec_lo == dec_hi { "${dec_lo}s" } else { "${dec_lo}s–${dec_hi}s" }
+            } else {
+                "about $y"
+            }
+            let conf = if rough { "low" } else if hi - lo <= 4 { "high" } else if hi - lo <= 10 { "medium" } else { "low" }
+            out.push(PhotoDateEstimate {
+                path: photo.path.clone(), dated: true, year: y, low: lo, high: hi,
+                rough, source: "estimated", label: lbl, confidence: conf, disagree, needs_born,
+            })
+            continue
+        }
+
+        // 6. Non-camera file date fallback
+        if file_year is .Some(fy) {
+            out.push(PhotoDateEstimate {
+                path: photo.path.clone(), dated: true, year: fy, low: fy, high: fy,
+                source: "file date", label: "$fy", confidence: "high",
+            })
+            continue
+        }
+
+        // 7. Undated
+        out.push(PhotoDateEstimate {
+            path: photo.path.clone(), dated: false, needs_born,
+        })
+    }
+    out
+}
+
+// ============================================================================
+// 2. Inverted-Prefix Search Index (`api_search.py`)
+// ============================================================================
+
+pub fn search_tokens(s: str) -> Vec<str> {
+    let folded = ff.core.fold_text(s)
+    let out: Vec<str> = []
+    let n = folded.len()
+    let i: u64 = 0
+    while i < n {
+        let b = folded.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            let start = i
+            while i < n {
+                let c = folded.byte(i)
+                if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { i += 1 } else { break }
+            }
+            out.push(folded[start..i].clone())
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+pub struct PersonSearchHit {
+    pub name: str
+    pub photos: u64
+    pub tier: f64
+    pub exact_hits: u64
+}
+
+pub struct PhotoSearchHit {
+    pub path: str
+    pub caption: str
+    pub order: i64
+    pub tier: i64
+    pub score: f64
+}
+
+pub struct SearchResults {
+    pub people: Vec<PersonSearchHit>
+    pub total_people: u64
+    pub photos: Vec<PhotoSearchHit>
+    pub total_photos: u64
+}
+
+priv fn score_name_tokens(words: [str], qt: [str], qs: str) -> Option<(f64, u64)> {
+    let key = std.text.join(words.to_vec(), " ")
+    if key == qs {
+        return .Some((4.0, qt.len()))
+    }
+    if key.starts_with(qs) {
+        let ex: u64 = 0
+        for t in qt {
+            for w in words { if w == t { ex += 1; break } }
+        }
+        return .Some((3.0, ex))
+    }
+    let all_prefix = true
+    let ex: u64 = 0
+    for t in qt {
+        let hit = false
+        for w in words {
+            if w.starts_with(t) { hit = true }
+            if w == t { ex += 1 }
+        }
+        if !hit { all_prefix = false; break }
+    }
+    if all_prefix { .Some((2.0, ex)) } else { .None }
+}
+
+/// Search people (names, aliases, tree years, FS IDs) and photos (captions, filenames) with exact tier ranking.
+pub fn search_library(
+    query: str,
+    people_limit: u64,
+    photos_limit: u64,
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    labels: ff.core.LabelsDoc,
+    tree: ff.core.TreeDoc,
+    identities: ff.core.PeopleDoc,
+) -> SearchResults {
+    let qt = search_tokens(query)
+    if qt.is_empty() {
+        return SearchResults { people: [], total_people: 0, photos: [], total_photos: 0 }
+    }
+    let q_use: Vec<str> = []
+    for i in 0..std.num.min(8, qt.len()) { q_use.push(qt[i].clone()) }
+    let qs = std.text.join(q_use.clone(), " ")
+
+    // Count unique photos per person
+    let p_photos: Map<str, Set<str>> = Map.new()
+    let all_names: Set<str> = Set.new()
+    for f in faces {
+        if labels.names.get_view("${f.id}") is .Some(nv) {
+            let nm = nv.to_owned()
+            if !nm.is_empty() && nm != "_ignore" {
+                all_names.insert(nm.clone())
+                let s = p_photos.get_cloned(nm) ?? Set.new()
+                s.insert(f.photo.clone())
+                p_photos.insert(move nm, move s)
+            }
+        }
+    }
+    for n in tree.people.keys_view() { all_names.insert(n.clone()) }
+    for n in identities.entries.keys_view() { all_names.insert(n.clone()) }
+
+    let phits: Vec<PersonSearchHit> = []
+    for name in all_names.items_view() {
+        let main_w = search_tokens(name)
+        let best_tier: Option<f64> = .None
+        let best_ex: u64 = 0
+        if score_name_tokens(main_w.view_of(), q_use.view_of(), qs) is .Some(r) {
+            best_tier = .Some(r.0)
+            best_ex = r.1
+        }
+        let all_words = main_w
+        if identities.entries.get_view(name) is .Some(id) {
+            for a in id.aliases {
+                let aw = search_tokens(a.clone())
+                if score_name_tokens(aw.view_of(), q_use.view_of(), qs) is .Some(r) {
+                    let at = r.0 - 0.5
+                    let better = if best_tier is .Some(bt) { at > bt } else { true }
+                    if better { best_tier = .Some(at); best_ex = r.1 }
+                }
+                for w in aw { all_words.push(w.clone()) }
+            }
+            for w in search_tokens(id.familysearch_id.clone()) { all_words.push(w.clone()) }
+        }
+        if tree.people.get_view(name) is .Some(tp) {
+            for w in search_tokens(tp.born.clone()) { all_words.push(w.clone()) }
+            for w in search_tokens(tp.died.clone()) { all_words.push(w.clone()) }
+        }
+
+        // Cross-field / metadata AND fallback -> tier 0
+        if best_tier.is_none() {
+            let all_ok = true
+            let ex: u64 = 0
+            for t in q_use {
+                let hit = false
+                for w in all_words {
+                    if w.starts_with(t) { hit = true }
+                    if w == t { ex += 1 }
+                }
+                if !hit { all_ok = false; break }
+            }
+            if all_ok {
+                best_tier = .Some(0.0)
+                best_ex = ex
+            }
+        }
+
+        if best_tier is .Some(t) {
+            let cnt = if p_photos.get_view(name) is .Some(s) { s.len() } else { 0 }
+            phits.push(PersonSearchHit { name: name.clone(), photos: cnt, tier: t, exact_hits: best_ex })
+        }
+    }
+    phits.sort_by { a, b =>
+        if a.tier > b.tier { .Less } else if a.tier < b.tier { .Greater }
+        else if a.photos > b.photos { .Less } else if a.photos < b.photos { .Greater }
+        else if a.exact_hits > b.exact_hits { .Less } else if a.exact_hits < b.exact_hits { .Greater }
+        else { a.name.cmp(b.name) }
+    }
+    let total_people = phits.len()
+    if phits.len() > people_limit { phits.truncate(people_limit) }
+
+    // Photos search
+    let face_photos: Set<str> = Set.new()
+    for f in faces { face_photos.insert(f.photo.clone()) }
+
+    let photo_hits: Vec<PhotoSearchHit> = []
+    for p in photos {
+        let cap_w = search_tokens(p.caption)
+        let leaf = std.path.file_name(p.path) ?? p.path.clone()
+        let file_w = search_tokens(leaf)
+        let combined = cap_w.clone()
+        for w in move file_w { combined.push(move w) }
+
+        let all_ok = true
+        for t in q_use {
+            let hit = false
+            for w in combined { if w.starts_with(t) { hit = true; break } }
+            if !hit { all_ok = false; break }
+        }
+        if !all_ok { continue }
+
+        let cap_low = ff.core.ascii_lower(p.caption.trim())
+        let is_file_cap = cap_low.ends_with(".jpg") || cap_low.ends_with(".jpeg")
+            || cap_low.ends_with(".png") || cap_low.ends_with(".heic")
+            || cap_low.ends_with(".webp") || cap_low.ends_with(".tif") || cap_low.ends_with(".tiff")
+        let cap_key = std.text.join(cap_w.clone(), " ")
+        let all_in_cap = true
+        let cap_exact: u64 = 0
+        for t in q_use {
+            let h = false
+            for w in cap_w {
+                if w.starts_with(t) { h = true }
+                if w == t { cap_exact += 1 }
+            }
+            if !h { all_in_cap = false }
+        }
+        let tier: i64 = if is_file_cap {
+            1
+        } else if !cap_w.is_empty() && cap_key.starts_with(qs) {
+            3
+        } else if !cap_w.is_empty() && all_in_cap {
+            2
+        } else {
+            1
+        }
+        let score = 3.0 * cap_exact.to_f64()
+            + (if !p.is_familysearch() { 4.0 } else { 0.0 })
+            + (if face_photos.contains(p.path) { 1.0 } else { 0.0 })
+            - p.caption.len().to_f64() / 40.0
+        photo_hits.push(PhotoSearchHit {
+            path: p.path.clone(),
+            caption: p.caption.clone(),
+            order: p.order,
+            tier,
+            score,
+        })
+    }
+    photo_hits.sort_by { a, b =>
+        let c = b.tier.cmp(a.tier)
+        if !(c is .Equal) { return c }
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.order.cmp(b.order) }
+    }
+    let total_photos = photo_hits.len()
+    if photo_hits.len() > photos_limit { photo_hits.truncate(photos_limit) }
+
+    SearchResults { people: phits, total_people, photos: photo_hits, total_photos }
+}
+
+// ============================================================================
+// 3. Home Dashboard Overview & Import Batch Counts (`api_home.py`, `api_imports.py`)
+// ============================================================================
+
+pub struct ImportBatchSummary {
+    pub batch: str
+    pub photos: u64
+    pub faces: u64
+    pub named: u64
+    pub skipped: u64
+    pub unnamed: u64
+    pub unnamed_photos: u64
+    pub awaiting: u64
+}
+
+pub struct HomeOverview {
+    pub total_faces: u64
+    pub named_faces: u64
+    pub ignored_faces: u64
+    pub done_faces: u64
+    pub album_total_faces: u64
+    pub album_named_faces: u64
+    pub fs_total_faces: u64
+    pub fs_named_faces: u64
+    pub total_photos: u64
+    pub photos_with_faces: u64
+    pub photos_fully_named: u64
+    pub named_people: u64
+    pub tree_people: u64
+    pub visible_people: u64
+    pub imports: Vec<ImportBatchSummary>
+}
+
+pub fn compute_import_batches(
+    album_name: str,
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    labels: ff.core.LabelsDoc,
+) -> Vec<ImportBatchSummary> {
+    let faces_by_photo: Map<str, Vec<i64>> = Map.new()
+    for f in faces {
+        let v = faces_by_photo.get_cloned(f.photo) ?? []
+        v.push(f.id)
+        faces_by_photo.insert(f.photo.clone(), move v)
+    }
+    let batches: Map<str, ImportBatchSummary> = Map.new()
+    for p in photos {
+        if p.batch == album_name || p.batch.is_empty() { continue }
+        let cur = batches.get_cloned(p.batch) ?? ImportBatchSummary {
+            batch: p.batch.clone(), photos: 0, faces: 0, named: 0, skipped: 0, unnamed: 0, unnamed_photos: 0, awaiting: 0,
+        }
+        cur.photos += 1
+        let fids = faces_by_photo.get_cloned(p.path) ?? []
+        let photo_unnamed: u64 = 0
+        for fid in fids {
+            cur.faces += 1
+            if labels.names.get_view("$fid") is .Some(nv) {
+                let s = nv.to_owned()
+                if s == "_ignore" { cur.skipped += 1 }
+                else if !s.is_empty() { cur.named += 1 }
+                else { cur.unnamed += 1; photo_unnamed += 1 }
+            } else {
+                cur.unnamed += 1
+                photo_unnamed += 1
+            }
+        }
+        if photo_unnamed > 0 { cur.unnamed_photos += 1 }
+        for tag in p.tags {
+            if tag.resolved.trim().is_empty() { cur.awaiting += 1 }
+        }
+        batches.insert(p.batch.clone(), move cur)
+    }
+    let out: Vec<ImportBatchSummary> = []
+    for k in batches.keys_view() {
+        if batches.get_cloned(k) is .Some(b) { out.push(move b) }
+    }
+    out.sort_by { a, b => b.batch.cmp(a.batch) }
+    out
+}
+
+pub fn compute_home_overview(
+    album_name: str,
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    labels: ff.core.LabelsDoc,
+    tree: ff.core.TreeDoc,
+    hidden: Set<str>,
+) -> HomeOverview {
+    let is_fs: Map<str, bool> = Map.new()
+    for p in photos { is_fs.insert(p.path.clone(), p.is_familysearch()) }
+
+    let named_faces: u64 = 0
+    let ignored_faces: u64 = 0
+    let album_total: u64 = 0
+    let album_named: u64 = 0
+    let fs_total: u64 = 0
+    let fs_named: u64 = 0
+
+    let faces_per_photo: Map<str, u64> = Map.new()
+    let done_per_photo: Map<str, u64> = Map.new()
+    let named_people_set: Set<str> = Set.new()
+
+    for f in faces {
+        let fs = is_fs.get_cloned(f.photo) ?? false
+        if fs { fs_total += 1 } else { album_total += 1 }
+        faces_per_photo.insert(f.photo.clone(), (faces_per_photo.get_cloned(f.photo) ?? 0) + 1)
+        if labels.names.get_view("${f.id}") is .Some(nv) {
+            let s = nv.to_owned()
+            if s == "_ignore" {
+                ignored_faces += 1
+                done_per_photo.insert(f.photo.clone(), (done_per_photo.get_cloned(f.photo) ?? 0) + 1)
+            } else if !s.is_empty() {
+                named_faces += 1
+                if fs { fs_named += 1 } else { album_named += 1 }
+                done_per_photo.insert(f.photo.clone(), (done_per_photo.get_cloned(f.photo) ?? 0) + 1)
+                if !hidden.contains(s) { named_people_set.insert(move s) }
+            }
+        }
+    }
+
+    let with_faces: u64 = 0
+    let fully_named: u64 = 0
+    for p in photos {
+        let fc = faces_per_photo.get_cloned(p.path) ?? 0
+        if fc > 0 {
+            with_faces += 1
+            if (done_per_photo.get_cloned(p.path) ?? 0) == fc {
+                fully_named += 1
+            }
+        }
+    }
+
+    let vis_people: Set<str> = named_people_set.clone()
+    let tree_vis: u64 = 0
+    for n in tree.people.keys_view() {
+        if !hidden.contains(n) {
+            tree_vis += 1
+            vis_people.insert(n.clone())
+        }
+    }
+
+    HomeOverview {
+        total_faces: faces.len(),
+        named_faces,
+        ignored_faces,
+        done_faces: named_faces + ignored_faces,
+        album_total_faces: album_total,
+        album_named_faces: album_named,
+        fs_total_faces: fs_total,
+        fs_named_faces: fs_named,
+        total_photos: photos.len(),
+        photos_with_faces: with_faces,
+        photos_fully_named: fully_named,
+        named_people: named_people_set.len(),
+        tree_people: tree_vis,
+        visible_people: vis_people.len(),
+        imports: compute_import_batches(album_name, photos, faces, labels),
+    }
+}

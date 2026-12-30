@@ -1,0 +1,249 @@
+namespace ff.core
+
+// Identity details for named people: FamilySearch IDs, aliases, hidden tag import metadata,
+// and FamilySearch biographical context (parity with `people.py`).
+
+pub fn parse_people_json(text: str) -> PeopleDoc fails { Error } {
+    let val = std.json.Value.parse(text) catch { e => fail json_err(e) }
+    let entries: Map<str, PersonIdentity> = Map.new()
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let obj = values[i]
+                let id = PersonIdentity {}
+                match obj {
+                    .Object { keys: ek, values: ev } => {
+                        for j in 0..ek.len() {
+                            let k = ek[j]
+                            let v = ev[j]
+                            if k == "familysearch_id" {
+                                id.familysearch_id = v.as_str() ?? ""
+                            } else if k == "aliases" {
+                                for a in 0..v.len() {
+                                    if v.at_view(a) is .Some(av) {
+                                        if av.as_str() is .Some(s) { id.aliases.push(move s) }
+                                    }
+                                }
+                            } else if k == "hidden_tag_import" {
+                                if !v.is_null() && v.is_object() {
+                                    id.has_hidden_tag_import = true
+                                    id.hidden_tag_import = HiddenTagInfo {
+                                        reason: json_str_or(v, "reason", ""),
+                                        import_run: json_str_or(v, "import_run", ""),
+                                        hidden_at: json_str_or(v, "hidden_at", ""),
+                                    }
+                                }
+                            } else if k == "familysearch_tag_name" {
+                                id.familysearch_tag_name = v.as_str() ?? ""
+                            } else if k == "source" {
+                                id.source = v.as_str() ?? ""
+                            } else if k == "familysearch" {
+                                if v.is_object() {
+                                    id.fs_name = json_str_or(v, "name", "")
+                                    id.fs_lifespan = json_str_or(v, "lifespan", "")
+                                    id.fs_living = json_bool_or(v, "living", false)
+                                    id.fs_source_url = json_str_or(v, "source_url", "")
+                                    id.fs_match_reason = json_str_or(v, "match_reason", "")
+                                    if v.get_view("birth") is .Some(bv) {
+                                        id.fs_birth_date = json_str_or(bv.to_owned(), "date", "")
+                                    }
+                                    if v.get_view("death") is .Some(dv) {
+                                        id.fs_death_date = json_str_or(dv.to_owned(), "date", "")
+                                    }
+                                    id.raw_extra.insert(k.clone(), v.clone())
+                                }
+                            } else {
+                                id.raw_extra.insert(k.clone(), v.clone())
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                entries.insert(keys[i].clone(), move id)
+            }
+        },
+        _ => {},
+    }
+    PeopleDoc { entries }
+}
+
+pub fn encode_people_json(doc: PeopleDoc) -> str {
+    let names: Vec<str> = []
+    for k in doc.entries.keys_view() { names.push(k.clone()) }
+    names.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for idx in 0..names.len() {
+        let name = names[idx]
+        let .Some(id) = doc.entries.get_view(name) else { continue }
+        if idx > 0 { out.push_byte(',') }
+        push_json_str(mut out, name)
+        out.push_str(":{")
+        let fields: Vec<(str, str)> = []
+        if !id.aliases.is_empty() {
+            let ab = std.bytes.Bytes.new()
+            ab.push_byte('[')
+            for a in 0..id.aliases.len() {
+                if a > 0 { ab.push_byte(',') }
+                push_json_str(mut ab, id.aliases[a])
+            }
+            ab.push_byte(']')
+            fields.push(("aliases", ab.to_str() ?? "[]"))
+        }
+        if !id.familysearch_id.is_empty() {
+            let fb = std.bytes.Bytes.new()
+            push_json_str(mut fb, id.familysearch_id.clone())
+            fields.push(("familysearch_id", fb.to_str() ?? "\"\""))
+        }
+        if !id.familysearch_tag_name.is_empty() {
+            let tb = std.bytes.Bytes.new()
+            push_json_str(mut tb, id.familysearch_tag_name.clone())
+            fields.push(("familysearch_tag_name", tb.to_str() ?? "\"\""))
+        }
+        if id.has_hidden_tag_import {
+            let hb = std.bytes.Bytes.new()
+            hb.push_str("{\"hidden_at\":")
+            push_json_str(mut hb, id.hidden_tag_import.hidden_at.clone())
+            hb.push_str(",\"import_run\":")
+            push_json_str(mut hb, id.hidden_tag_import.import_run.clone())
+            hb.push_str(",\"reason\":")
+            push_json_str(mut hb, id.hidden_tag_import.reason.clone())
+            hb.push_byte('}')
+            fields.push(("hidden_tag_import", hb.to_str() ?? "{}"))
+        }
+        if !id.source.is_empty() {
+            let sb = std.bytes.Bytes.new()
+            push_json_str(mut sb, id.source.clone())
+            fields.push(("source", sb.to_str() ?? "\"\""))
+        }
+        for ek in id.raw_extra.keys_view() {
+            if id.raw_extra.get_view(ek) is .Some(ev) {
+                fields.push((ek.clone(), ev.to_owned().encode()))
+            }
+        }
+        fields.sort_by { a, b => a.0.cmp(b.0) }
+        for f in 0..fields.len() {
+            if f > 0 { out.push_byte(',') }
+            push_json_str(mut out, fields[f].0)
+            out.push_byte(':')
+            out.push_str(fields[f].1)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    let compact = out.to_str() ?? "{}"
+    std.json.format_pretty_with(compact, std.json.PrettyOptions { indent: 1 }) catch { std.json.Bad { .. } => compact }
+}
+
+pub fn load_people(data_dir: str) -> PeopleDoc needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(data_dir, "people.json")
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return PeopleDoc {} }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail .Io { message: "$p: $kind" },
+        std.Malformed { .. } => fail .Malformed { message: "people.json not UTF-8" },
+    }
+    parse_people_json(text)?
+}
+
+pub fn save_people(data_dir: str, doc: PeopleDoc) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let path = std.path.join(data_dir, "people.json")
+    let text = encode_people_json(doc)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { e => fail io_err(e) }
+}
+
+/// Resolve an incoming name or FamilySearch ID against `people.json` and known library names.
+pub fn resolve_identity(doc: PeopleDoc, name: str, familysearch_id: str, known_names: [str]) -> Option<str> {
+    let fid = ascii_upper(familysearch_id.trim())
+    if !fid.is_empty() {
+        for owner in doc.entries.keys_view() {
+            if doc.entries.get_view(owner) is .Some(info) {
+                if ascii_upper(info.familysearch_id.trim()) == fid {
+                    return .Some(owner.clone())
+                }
+            }
+        }
+    }
+    let key = norm_key(name)
+    if key.is_empty() { return .None }
+    for owner in doc.entries.keys_view() {
+        if doc.entries.get_view(owner) is .Some(info) {
+            for a in info.aliases {
+                if norm_key(a) == key {
+                    return .Some(owner.clone())
+                }
+            }
+        }
+    }
+    for kn in known_names {
+        if norm_key(kn) == key {
+            return .Some(kn.clone())
+        }
+    }
+    .None
+}
+
+/// Link an alias and/or FamilySearch ID to a library person without erasing existing IDs.
+pub fn link_identity_in_doc(mut doc: PeopleDoc, library_name: str, incoming_name: str, familysearch_id: str) {
+    let info = doc.entries.get_cloned(library_name) ?? PersonIdentity {}
+    let inc = incoming_name.trim()
+    let inc_key = norm_key(inc)
+    if !inc_key.is_empty() && inc_key != norm_key(library_name) {
+        let found = false
+        for a in info.aliases {
+            if norm_key(a) == inc_key { found = true }
+        }
+        if !found {
+            info.aliases.push(move inc)
+        }
+    }
+    let fid = ascii_upper(familysearch_id.trim())
+    if !fid.is_empty() {
+        info.familysearch_id = move fid
+    }
+    doc.entries.insert(library_name.clone(), move info)
+}
+
+/// Rename/merge `old_name` into `new_name` in `PeopleDoc` (matching `people.rename`).
+pub fn rename_identity_in_doc(mut doc: PeopleDoc, old_name: str, new_name: str) -> bool {
+    let .Some(old_info) = doc.entries.remove(old_name) else { return false }
+    let merged = doc.entries.get_cloned(new_name) ?? PersonIdentity {}
+    let new_key = norm_key(new_name)
+
+    // Merge aliases: all old aliases + old_name itself (if different from new_name)
+    let candidates: Vec<str> = old_info.aliases
+    candidates.push(old_name.clone())
+    for c in candidates {
+        let ck = norm_key(c)
+        if ck.is_empty() || ck == new_key { continue }
+        let exists = false
+        for ex in merged.aliases {
+            if norm_key(ex) == ck { exists = true }
+        }
+        if !exists {
+            merged.aliases.push(c.clone())
+        }
+    }
+    if merged.familysearch_id.is_empty() && !old_info.familysearch_id.is_empty() {
+        merged.familysearch_id = old_info.familysearch_id
+    }
+    if merged.familysearch_tag_name.is_empty() && !old_info.familysearch_tag_name.is_empty() {
+        merged.familysearch_tag_name = old_info.familysearch_tag_name
+    }
+    if merged.source.is_empty() && !old_info.source.is_empty() {
+        merged.source = old_info.source
+    }
+    if !merged.has_hidden_tag_import && old_info.has_hidden_tag_import {
+        merged.has_hidden_tag_import = true
+        merged.hidden_tag_import = old_info.hidden_tag_import
+    }
+    for ek in old_info.raw_extra.keys_view() {
+        if !merged.raw_extra.contains(ek) {
+            if old_info.raw_extra.get_cloned(ek) is .Some(ev) {
+                merged.raw_extra.insert(ek.clone(), move ev)
+            }
+        }
+    }
+    doc.entries.insert(new_name.clone(), move merged)
+    true
+}

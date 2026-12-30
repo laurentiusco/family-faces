@@ -1,0 +1,188 @@
+namespace ff.fs
+
+// Unit tests verifying parity with tests/test_familysearch_*.py
+
+test "familysearch hints deduplicate photos and ignore out-of-scope names" {
+    let ids = ff.core.PeopleDoc {}
+    ids.entries.insert("Confirmed name", ff.core.PersonIdentity { familysearch_id: "TEST-001" })
+    let photos: Vec<ff.core.PhotoRecord> = [
+        ff.core.PhotoRecord {
+            path: "source.jpg",
+            source: "FamilySearch",
+            tags: [
+                ff.core.PhotoTag { resolved: "Old name", familysearch_id: "TEST-001" },
+                ff.core.PhotoTag { resolved: "Confirmed name", familysearch_id: "TEST-001" },
+            ],
+        },
+    ]
+    let hints = photo_name_hints(photos.view_of(), ids, .None)
+    assert hints.contains("source.jpg")
+    let h0 = hints.get_cloned("source.jpg") ?? []
+    assert h0.len() == 1 && h0[0].name == "Confirmed name" && h0[0].familysearch_id == "TEST-001"
+
+    let faces: Vec<ff.core.FaceRecord> = [
+        ff.core.FaceRecord { id: 0, photo: "source.jpg" },
+        ff.core.FaceRecord { id: 1, photo: "source.jpg" },
+    ]
+    let gh = group_source_hints([0, 1], faces.view_of(), hints, 6)
+    assert gh.len() == 1 && gh[0].photos == 1
+}
+
+test "familysearch scope separates maternal and paternal branches cleanly" {
+    let people: Map<str, ff.core.TreePerson> = Map.new()
+    for n in ["Root", "Mother", "Father", "Maternal Grandma", "Paternal Grandpa", "Maternal Uncle", "Uncle Wife"] {
+        people.insert(n.clone(), ff.core.TreePerson {})
+    }
+    let tree = ff.core.TreeDoc {
+        people,
+        parents: [
+            ("Mother", "Root"),
+            ("Father", "Root"),
+            ("Maternal Grandma", "Mother"),
+            ("Maternal Grandma", "Maternal Uncle"),
+            ("Paternal Grandpa", "Father"),
+        ],
+        partners: [
+            ("Mother", "Father"),
+            ("Maternal Uncle", "Uncle Wife"),
+        ],
+    }
+    let ids = ff.core.PeopleDoc {}
+    ids.entries.insert("Root", ff.core.PersonIdentity { familysearch_id: "ROOT-001" })
+    ids.entries.insert("Mother", ff.core.PersonIdentity { familysearch_id: "MOMM-001" })
+    ids.entries.insert("Father", ff.core.PersonIdentity { familysearch_id: "DADD-001" })
+
+    let photos: Vec<ff.core.PhotoRecord> = [
+        ff.core.PhotoRecord { path: "album.jpg" },
+        ff.core.PhotoRecord {
+            path: "maternal.jpg",
+            source: "FamilySearch",
+            tags: [ff.core.PhotoTag { resolved: "Mother", familysearch_id: "MOMM-001" }],
+        },
+        ff.core.PhotoRecord {
+            path: "paternal.jpg",
+            source: "FamilySearch",
+            tags: [ff.core.PhotoTag { resolved: "Father", familysearch_id: "DADD-001" }],
+        },
+    ]
+
+    let scope = build_scope(photos.view_of(), ids.clone(), tree.clone(), .Some(MatchingConfig {
+        branch: "maternal",
+        root_id: "ROOT-001",
+        parent_id: "MOMM-001",
+    }))?
+
+    assert scope.allows_name("Mother")
+    assert scope.allows_name("Root")
+    assert scope.allows_name("Uncle Wife")
+    assert !scope.allows_name("Father")
+    assert !scope.allows_name("Paternal Grandpa")
+    assert scope.allows_face(ff.core.FaceRecord { id: 0, photo: "album.jpg" })
+    assert scope.allows_face(ff.core.FaceRecord { id: 1, photo: "maternal.jpg" })
+    assert !scope.allows_face(ff.core.FaceRecord { id: 2, photo: "paternal.jpg" })
+
+    // Paternal branch infers Father automatically when father_id omitted
+    let pscope = build_scope(photos.view_of(), ids, tree, .Some(MatchingConfig {
+        branch: "paternal",
+        root_id: "ROOT-001",
+        parent_id: "MOMM-001",
+    }))?
+    assert pscope.allows_name("Father")
+    assert pscope.allows_name("Paternal Grandpa")
+    assert !pscope.allows_name("Maternal Grandma")
+}
+
+test "familysearch tags map clear boxes, skip whole-photo boxes, and protect manual labels" {
+    let photos: Vec<ff.core.PhotoRecord> = [
+        ff.core.PhotoRecord { path: "m1.jpg", source: "FamilySearch", memory_id: "1001" },
+    ]
+    let faces: Vec<ff.core.FaceRecord> = [
+        ff.core.FaceRecord { id: 0, photo: "m1.jpg", bbox: [100.0, 100.0, 200.0, 200.0], img_w: 1000 },
+        ff.core.FaceRecord { id: 1, photo: "m1.jpg", bbox: [600.0, 100.0, 700.0, 200.0], img_w: 1000 },
+    ]
+    let labels = ff.core.LabelsDoc {}
+    labels.names.insert("1", "Manual Name")
+
+    let dims: Map<str, (u32, u32)> = Map.new()
+    dims.insert("m1.jpg", (1000u32, 1000u32))
+
+    let payload = MemoryTagPayload {
+        memory_id: "1001",
+        read_at: "2026-12-30T12:00:00",
+        people: [
+            // Valid specific box matching face 0
+            MemoryPersonTag {
+                memory_person_id: "mp1",
+                person_id: "ABCD-123",
+                name: "Jane Doe",
+                regions: [MemoryTagRegion { x: 0.09, y: 0.09, width: 0.12, height: 0.12 }],
+            },
+            // Box matching face 1 which already has manual label -> conflict, not overwritten
+            MemoryPersonTag {
+                memory_person_id: "mp2",
+                person_id: "WXYZ-789",
+                name: "John Smith",
+                regions: [MemoryTagRegion { x: 0.59, y: 0.09, width: 0.12, height: 0.12 }],
+            },
+            // Whole-photo box (>0.5 area) -> ignored for face matching
+            MemoryPersonTag {
+                memory_person_id: "mp3",
+                person_id: "BIGG-001",
+                name: "Big Box Person",
+                regions: [MemoryTagRegion { x: 0.0, y: 0.0, width: 0.9, height: 0.9 }],
+            },
+        ],
+    }
+
+    let res = map_memories(photos.view_of(), ff.core.PeopleDoc {}, labels, faces.view_of(), [payload], dims, [])
+    assert res.labels.names.get_cloned("0") == .Some("Jane Doe")
+    assert res.labels.names.get_cloned("1") == .Some("Manual Name")
+    assert res.report.new_face_labels.len() == 1 && res.report.new_face_labels[0] == 0
+    assert res.report.manual_face_conflicts.len() == 1
+    assert res.report.manual_face_conflicts[0].face == 1
+}
+
+test "familysearch cleanup hides unlinked tag imports but protects tree and album people" {
+    let ids = ff.core.PeopleDoc {}
+    ids.entries.insert("Tree Person", ff.core.PersonIdentity { familysearch_id: "AAAA-111" })
+    ids.entries.insert("Album Person", ff.core.PersonIdentity { familysearch_id: "BBBB-222" })
+    ids.entries.insert("Unlinked Stranger", ff.core.PersonIdentity { familysearch_id: "CCCC-333" })
+
+    let tree = ff.core.TreeDoc {}
+    tree.people.insert("Tree Person", ff.core.TreePerson {})
+
+    let photos: Vec<ff.core.PhotoRecord> = [ff.core.PhotoRecord { path: "alb.jpg" }]
+    let faces: Vec<ff.core.FaceRecord> = [ff.core.FaceRecord { id: 0, photo: "alb.jpg" }]
+    let labels = ff.core.LabelsDoc {}
+    labels.names.insert("0", "Album Person")
+
+    let new_ppl: Vec<NewTagPerson> = [
+        NewTagPerson { name: "Tree Person", person_id: .Some("AAAA-111") },
+        NewTagPerson { name: "Album Person", person_id: .Some("BBBB-222") },
+        NewTagPerson { name: "Unlinked Stranger", person_id: .Some("CCCC-333") },
+    ]
+    let (upd, rep) = hide_unlinked(ids, tree.clone(), photos.view_of(), faces.view_of(), labels.clone(), new_ppl.view_of(), "run1", "2026-12-30")
+    assert rep.hidden.len() == 1 && rep.hidden[0] == "Unlinked Stranger"
+    assert rep.kept.len() == 2
+
+    let hid = hidden_names(upd.clone(), tree.clone(), photos.view_of(), faces.view_of(), labels.clone())
+    assert hid.contains("Unlinked Stranger") && !hid.contains("Tree Person") && !hid.contains("Album Person")
+
+    // Adding them to the tree dynamically unhides them
+    tree.people.insert("Unlinked Stranger", ff.core.TreePerson {})
+    let hid2 = hidden_names(upd, tree, photos.view_of(), faces.view_of(), labels)
+    assert !hid2.contains("Unlinked Stranger")
+}
+
+test "familysearch upload face_rectangle, memory_target, and cycle detection" {
+    let f = ff.core.FaceRecord { id: 0, photo: "a.jpg", bbox: [-10.0, 50.0, 210.0, 150.0], img_w: 200 }
+    let r = face_rectangle(f, 200u32, 200u32)?
+    assert r.x == 0.0 && r.width == 1.0 && r.y == 0.25 && r.height == 0.5
+
+    assert parse_memory_url_id("https://www.familysearch.org/en/memories/memory/987654") == .Some("987654")
+    assert parse_memory_url_id("http://www.familysearch.org/en/memories/memory/987654").is_none()
+    assert parse_memory_url_id("https://evil.example/en/memories/memory/987654").is_none()
+
+    assert check_parent_cycles([("A", "B"), ("B", "C")]).is_none()
+    assert check_parent_cycles([("A", "B"), ("B", "C"), ("C", "A")]).is_some()
+}

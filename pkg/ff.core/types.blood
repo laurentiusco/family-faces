@@ -1,0 +1,513 @@
+namespace ff.core
+
+@derive(std.Show)
+pub enum Error {
+    Io { message: str }
+    Invalid { message: str }
+    NotFound { message: str }
+    Conflict { message: str }
+    Malformed { message: str }
+    Image { message: str }
+}
+
+pub fn io_err(e: std.sys.IoError) -> Error {
+    .Io { message: "${e.path}: ${e.kind}" }
+}
+
+pub fn json_err(e: std.json.Bad) -> Error {
+    .Malformed { message: "invalid JSON at byte ${e.at}" }
+}
+
+pub fn img_err(e: image.Error) -> Error {
+    .Image { message: "$e" }
+}
+
+pub fn path_basename(p: str) -> str {
+    let norm = p.replace("\\", "/")
+    let parts = norm.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if !parts[i].is_empty() { return parts[i].clone() }
+    }
+    p.clone()
+}
+
+pub struct FamilySearchSettings {
+    pub connection_script: str = ""
+    pub upload_script: str = ""
+}
+
+pub struct Settings {
+    pub library: str = ""
+    pub data: str = ""
+    pub album_name: str = ""
+    pub home_person: str = ""
+    pub familysearch: FamilySearchSettings = FamilySearchSettings {}
+    pub rotate_skip: Vec<str> = []
+}
+
+pub struct AppConfig {
+    pub app_dir: str
+    pub config_path: str
+    pub library: str
+    pub data: str
+    pub configured: bool
+    pub legacy: bool
+    pub album_name: str
+    pub home_person: str
+    pub models_dir: str
+    pub fs_connection_script: str
+    pub fs_upload_script: str
+    pub fs_enabled: bool
+    pub rotate_skip: Vec<str>
+}
+
+pub struct PhotoTag {
+    pub name: str = ""
+    pub resolved: str = ""
+    pub familysearch_id: str = ""
+    pub memory_id: str = ""
+    pub memory_person_id: str = ""
+    pub source_url: str = ""
+    pub face: Option<i64> = .None
+    pub faces: Vec<i64> = []
+    pub has_box: bool = false
+    pub box_coords: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub box_units: str = ""
+    pub source: str = ""
+}
+
+pub struct PhotoRecord {
+    pub path: str
+    pub sha256: str = ""
+    pub batch: str = ""
+    pub order: i64 = 0
+    pub caption: str = ""
+    pub date: str = ""
+    pub date_source: str = ""
+    pub date_file: str = ""
+    pub source: str = ""
+    pub source_url: str = ""
+    pub memory_id: str = ""
+    pub preview_path: str = ""
+    pub original_available: bool = true
+    pub tags: Vec<PhotoTag> = []
+    pub turned: i64 = 0
+    pub run: str = ""
+    pub fs_tags_read_at: str = ""
+    pub fs_tag_count: Option<i64> = .None
+}
+
+pub fn PhotoRecord.is_familysearch(p: PhotoRecord) -> bool {
+    p.source == "FamilySearch" || !p.memory_id.is_empty()
+}
+
+pub struct FaceRecord {
+    pub id: i64
+    pub photo: str
+    pub bbox: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub size: f64 = 0.0
+    pub score: f64 = 0.0
+    pub img_w: i64 = 0
+}
+
+pub struct FaceAttr {
+    pub has_age: bool = false
+    pub age: f64 = 0.0
+    pub has_age_mivolo: bool = false
+    pub age_mivolo: f64 = 0.0
+    pub age_pending: bool = false
+    pub sex: str = ""
+    pub has_kps: bool = false
+    pub kps: [[f64; 2]; 5] = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+    pub frontal: bool = false
+    pub sharp: f64 = 0.0
+    pub bright: f64 = 0.0
+    pub contrast: f64 = 0.0
+    pub has_age_clip: bool = false
+    pub age_clip: f64 = 0.0
+    pub has_age_ff: bool = false
+    pub age_ff: f64 = 0.0
+}
+
+pub struct LabelsDoc {
+    pub names: Map<str, str> = Map.new()
+    pub rejected: Vec<i64> = []
+    pub sources: Map<str, str> = Map.new()
+    pub fs_tags: Map<str, std.json.Value> = Map.new()
+}
+
+pub struct ClusterHint {
+    pub name: str
+    pub count: i64
+}
+
+pub struct ClusterEntry {
+    pub id: i64
+    pub faces: Vec<i64> = []
+    pub sims: Vec<f64> = []
+    pub photos: i64 = 0
+    pub captioned: i64 = 0
+    pub hints: Vec<ClusterHint> = []
+}
+
+pub struct ClustersDoc {
+    pub threshold: f64 = 0.65
+    pub face_count: i64 = 0
+    pub clusters: Vec<ClusterEntry> = []
+    pub unclustered: Vec<i64> = []
+}
+
+pub struct HiddenTagInfo {
+    pub reason: str = ""
+    pub import_run: str = ""
+    pub hidden_at: str = ""
+}
+
+pub struct PersonIdentity {
+    pub familysearch_id: str = ""
+    pub aliases: Vec<str> = []
+    pub has_hidden_tag_import: bool = false
+    pub hidden_tag_import: HiddenTagInfo = HiddenTagInfo {}
+    pub familysearch_tag_name: str = ""
+    pub source: str = ""
+    pub fs_birth_date: str = ""
+    pub fs_death_date: str = ""
+    pub fs_lifespan: str = ""
+    pub fs_living: bool = false
+    pub fs_name: str = ""
+    pub fs_source_url: str = ""
+    pub fs_match_reason: str = ""
+    pub raw_extra: Map<str, std.json.Value> = Map.new()
+}
+
+pub struct PeopleDoc {
+    pub entries: Map<str, PersonIdentity> = Map.new()
+}
+
+pub struct TreePerson {
+    pub born: str = ""
+    pub died: str = ""
+    pub sex: str = ""
+}
+
+pub struct TreeDoc {
+    pub people: Map<str, TreePerson> = Map.new()
+    pub parents: Vec<(str, str)> = []
+    pub partners: Vec<(str, str)> = []
+}
+
+pub struct RemovedPhotoRecord {
+    pub path: str
+    pub moved_to: Option<str> = .None
+    pub index: i64 = 0
+    pub record: PhotoRecord
+    pub names: Map<str, Option<str>> = Map.new()
+    pub sources: Map<str, Option<str>> = Map.new()
+    pub removed: str = ""
+}
+
+pub struct MapDoc {
+    pub xy: Vec<[f64; 2]> = []
+    pub tile: i64 = 48
+    pub cols: i64 = 120
+}
+
+// --- Shared string, hash, and date/time utilities ---
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_ws = false
+    let started = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_ws(b) {
+            if started { in_ws = true }
+        } else {
+            if in_ws {
+                out.push_byte(' ')
+                in_ws = false
+            }
+            out.push_byte(b)
+            started = true
+        }
+    }
+    out.to_str() ?? s.trim()
+}
+
+pub fn norm_key(s: str) -> str {
+    ascii_lower(collapse_ws(s))
+}
+
+pub fn fold_latin_char(cp: u32) -> Option<u8> {
+    if cp >= 65 && cp <= 90 { return .Some((cp + 32).to_u8()) }
+    if cp >= 97 && cp <= 122 { return .Some(cp.to_u8()) }
+    if cp >= 48 && cp <= 57 { return .Some(cp.to_u8()) }
+    match cp {
+        0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC4 | 0xC5 | 0xE0 | 0xE1 | 0xE2 | 0xE3 | 0xE4 | 0xE5 => .Some('a'),
+        0xC7 | 0xE7 => .Some('c'),
+        0xC8 | 0xC9 | 0xCA | 0xCB | 0xE8 | 0xE9 | 0xEA | 0xEB => .Some('e'),
+        0xCC | 0xCD | 0xCE | 0xCF | 0xEC | 0xED | 0xEE | 0xEF => .Some('i'),
+        0xD1 | 0xF1 => .Some('n'),
+        0xD2 | 0xD3 | 0xD4 | 0xD5 | 0xD6 | 0xD8 | 0xF2 | 0xF3 | 0xF4 | 0xF5 | 0xF6 | 0xF8 => .Some('o'),
+        0xD9 | 0xDA | 0xDB | 0xDC | 0xF9 | 0xFA | 0xFB | 0xFC => .Some('u'),
+        0xDD | 0xFD | 0xFF => .Some('y'),
+        _ => .None,
+    }
+}
+
+/// Accent-folding lowercase helper matching NFKD + strip combining marks for common Latin text.
+pub fn fold_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for cp in s.chars() {
+        // Skip combining diacritical marks (U+0300..U+036F)
+        if cp >= 0x0300 && cp <= 0x036F { continue }
+        if fold_latin_char(cp) is .Some(b) {
+            out.push_byte(b)
+        } else if cp == 0xC6 || cp == 0xE6 {
+            out.push_str("ae")
+        } else if cp == 0xDF {
+            out.push_str("ss")
+        } else if cp == 0x2018 || cp == 0x2019 || cp == 0x02BB || cp == 0x02BC || cp == 0x27 || cp == 0x60 {
+            // drop apostrophes/backticks like Python fold()
+        } else if cp < 128 {
+            out.push_byte(cp.to_u8())
+        } else {
+            // preserve other unicode chars as UTF-8
+            push_utf8_cp(mut out, cp)
+        }
+    }
+    out.to_str() ?? ascii_lower(s)
+}
+
+pub fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+pub fn sha1_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha1(bytes)
+    std.enc.hex_str(digest)
+}
+
+pub fn is_valid_fs_pid(s: str) -> bool {
+    let t = s.trim()
+    if t.len() != 8 { return false }
+    if t.byte(4) != '-' { return false }
+    for i in 0..8 {
+        if i == 4 { continue }
+        let b = t.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_fs_pid_loose(s: str) -> bool {
+    let t = s.trim()
+    if t.len() != 8 && t.len() != 9 { return false }
+    if t.byte(4) != '-' { return false }
+    for i in 0..t.len() {
+        if i == 4 { continue }
+        let b = t.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn pad2(n: i64) -> str {
+    let v = if n < 0 { 0 } else { n }
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+pub fn pad4(n: i64) -> str {
+    let v = if n < 0 { 0 } else { n }
+    if v < 10 { "000$v" }
+    else if v < 100 { "00$v" }
+    else if v < 1000 { "0$v" }
+    else { "$v" }
+}
+
+pub fn month_num(m: std.time.Month) -> i64 {
+    m.to_i64()
+}
+
+pub fn month_abbr_upper(m: std.time.Month) -> str {
+    match m.to_u64() {
+        1 => "JAN", 2 => "FEB", 3 => "MAR", 4 => "APR",
+        5 => "MAY", 6 => "JUN", 7 => "JUL", 8 => "AUG",
+        9 => "SEP", 10 => "OCT", 11 => "NOV", _ => "DEC",
+    }
+}
+
+pub fn timestamp_parts_utc(ts: std.time.Timestamp) -> (std.time.Date, i64, i64, i64) {
+    let secs = std.i64.div_floor(ts.ns, 1_000_000_000)
+    let days = std.i64.div_floor(secs, 86400)
+    let rem = std.i64.rem_floor(secs, 86400)
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let ss = rem % 60
+    let clamped = std.num.clamp(days, std.time.CIVIL_MIN_DAY, std.time.CIVIL_MAX_DAY)
+    (std.time.civil_from_days(clamped), hh, mm, ss)
+}
+
+pub fn timestamp_local_iso(ts: std.time.Timestamp, offset_s: i64) -> str {
+    let shifted = std.time.Timestamp { ns: ts.ns + offset_s * 1_000_000_000 }
+    let (d, hh, mm, ss) = timestamp_parts_utc(shifted)
+    "${pad4(d.year.to_i64())}-${pad2(month_num(d.month))}-${pad2(d.day.to_i64())}T${pad2(hh)}:${pad2(mm)}:${pad2(ss)}"
+}
+
+pub fn now_local_iso() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let off = std.sys.Clock.zone_offset(ts) ?? 0
+    timestamp_local_iso(ts, off)
+}
+
+pub fn today_date_local() -> std.time.Date needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let off = std.sys.Clock.zone_offset(ts) ?? 0
+    let shifted = std.time.Timestamp { ns: ts.ns + off * 1_000_000_000 }
+    let (d, _, _, _) = timestamp_parts_utc(shifted)
+    d
+}
+
+pub fn today_ymd() -> str needs { std.sys.Clock } {
+    let d = today_date_local()
+    "${pad4(d.year.to_i64())}-${pad2(month_num(d.month))}-${pad2(d.day.to_i64())}"
+}
+
+pub fn snapshot_stamp_now() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let off = std.sys.Clock.zone_offset(ts) ?? 0
+    let shifted = std.time.Timestamp { ns: ts.ns + off * 1_000_000_000 }
+    let (d, hh, mm, _) = timestamp_parts_utc(shifted)
+    "${pad4(d.year.to_i64())}-${pad2(month_num(d.month))}-${pad2(d.day.to_i64())}_${pad2(hh)}${pad2(mm)}"
+}
+
+pub fn gedcom_date_today() -> str needs { std.sys.Clock } {
+    let d = today_date_local()
+    "${pad2(d.day.to_i64())} ${month_abbr_upper(d.month)} ${pad4(d.year.to_i64())}"
+}
+
+pub fn current_year() -> i64 needs { std.sys.Clock } {
+    today_date_local().year.to_i64()
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+pub fn round_dec(v: f64, places: u64) -> f64 {
+    let factor: f64 = match places {
+        0 => 1.0,
+        1 => 10.0,
+        2 => 100.0,
+        3 => 1000.0,
+        4 => 10000.0,
+        5 => 100000.0,
+        _ => 1000.0,
+    }
+    std.f64.round(v * factor) / factor
+}
+
+pub fn push_f64(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) {
+        out.push_str("0.0")
+        return
+    }
+    let s = std.text.show(v)
+    out.push_str(s)
+}
+
+pub fn json_str_or(v: std.json.Value, key: str, fallback: str) -> str {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_str() is .Some(s) { return s }
+    }
+    fallback.clone()
+}
+
+pub fn json_i64_or(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_i64() is .Some(n) { return n }
+        if sub.as_f64() is .Some(f) { return f.to_i64() }
+    }
+    fallback
+}
+
+pub fn json_f64_or(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_f64() is .Some(f) { return f }
+        if sub.as_i64() is .Some(n) { return n.to_f64() }
+    }
+    fallback
+}
+
+pub fn json_bool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for cp in s.chars() {
+        if n >= max_chars { break }
+        push_utf8_cp(mut out, cp)
+        n += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn version() -> str { "0.1.0" }

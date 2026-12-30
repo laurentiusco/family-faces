@@ -1,0 +1,897 @@
+namespace ff.core
+
+// Photo library registry (`photos.json`), SHA-256 hashing, path containment,
+// and `faces.json` / `labels.json` / `attrs.json` / `clusters.json` codecs.
+
+pub fn is_library_image_ext(path: str) -> bool {
+    let ext = ascii_lower(std.path.extension(path) ?? "")
+    ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp"
+}
+
+pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    sha256_hex(bytes)
+}
+
+/// Absolute path of a registered photo; refuses traversal or symlinks escaping `root`.
+pub fn safe_abspath(root: str, rel: str) -> str needs { std.sys.Fs } fails { Error } {
+    if rel.is_empty() {
+        fail .Invalid { message: "not in the library: $rel" }
+    }
+    let root_norm = std.path.normalize(std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => root.clone() })
+    let joined = std.path.join(root_norm, rel)
+    let resolved = std.path.normalize(std.sys.Fs.resolve(joined) catch { std.sys.IoError { .. } => std.path.normalize(joined) })
+    let prefix = if root_norm.ends_with("/") { root_norm.clone() } else { "${root_norm}/" }
+    if !resolved.starts_with(prefix) || resolved == root_norm {
+        fail .Invalid { message: "not in the library: $rel" }
+    }
+    resolved
+}
+
+priv fn walk_album_dir(
+    root_norm: str,
+    cur_dir: str,
+    rel_prefix: str,
+    skip_dirs: [str],
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(cur_dir) catch { e => fail io_err(e) }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        let full = std.path.join(cur_dir, entry.name)
+        let rel = if rel_prefix.is_empty() { entry.name.clone() } else { "${rel_prefix}/${entry.name}" }
+        match entry.kind {
+            .Dir => {
+                if entry.name.starts_with(".") || entry.name.starts_with("_") { continue }
+                let resolved = std.path.normalize(std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => full.clone() })
+                let is_skipped = false
+                for s in skip_dirs {
+                    if resolved == s { is_skipped = true }
+                }
+                if !is_skipped {
+                    walk_album_dir(root_norm, full, rel, skip_dirs, mut out)?
+                }
+            },
+            .File => {
+                if is_library_image_ext(entry.name) {
+                    out.push(move rel)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Relative POSIX paths of album photos in library order, skipping Inbox, Added photos, `_by_person`, `data`, `app_dir`, and `.`/`_` directories.
+pub fn album_files(cfg: AppConfig) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let root_norm = std.path.normalize(std.sys.Fs.resolve(cfg.library) catch { std.sys.IoError { .. } => cfg.library.clone() })
+    let skip: Vec<str> = [
+        std.path.normalize(std.sys.Fs.resolve(std.path.join(root_norm, "Inbox")) catch { std.sys.IoError { .. } => std.path.join(root_norm, "Inbox") }),
+        std.path.normalize(std.sys.Fs.resolve(std.path.join(root_norm, "Added photos")) catch { std.sys.IoError { .. } => std.path.join(root_norm, "Added photos") }),
+        std.path.normalize(std.sys.Fs.resolve(std.path.join(root_norm, "_by_person")) catch { std.sys.IoError { .. } => std.path.join(root_norm, "_by_person") }),
+        std.path.normalize(std.sys.Fs.resolve(cfg.data) catch { std.sys.IoError { .. } => cfg.data.clone() }),
+        std.path.normalize(std.sys.Fs.resolve(cfg.app_dir) catch { std.sys.IoError { .. } => cfg.app_dir.clone() }),
+    ]
+    let out: Vec<str> = []
+    let exists = std.sys.Fs.exists(root_norm) catch { std.sys.IoError { .. } => false }
+    if !exists { return out }
+    walk_album_dir(root_norm, root_norm, "", skip.view_of(), mut out)?
+    out.sort()
+    out
+}
+
+pub fn parse_photo_tag(v: std.json.Value) -> PhotoTag {
+    let face: Option<i64> = if v.get_view("face") is .Some(fv) {
+        if fv.is_null() { .None } else { fv.as_i64() }
+    } else {
+        .None
+    }
+    let faces: Vec<i64> = []
+    if v.get_view("faces") is .Some(fv) {
+        for i in 0..fv.len() {
+            if fv.at_view(i) is .Some(item) {
+                if item.as_i64() is .Some(n) { faces.push(n) }
+            }
+        }
+    }
+    let has_box = false
+    let box_coords: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    if v.get_view("box") is .Some(bv) {
+        if bv.is_array() && bv.len() == 4 {
+            let ok = true
+            for i in 0..4 {
+                if bv.at_view(i) is .Some(item) {
+                    if item.as_f64() is .Some(f) {
+                        box_coords[i] = f
+                    } else if item.as_i64() is .Some(n) {
+                        box_coords[i] = n.to_f64()
+                    } else {
+                        ok = false
+                    }
+                } else {
+                    ok = false
+                }
+            }
+            has_box = ok
+        }
+    }
+    PhotoTag {
+        name: json_str_or(v, "name", ""),
+        resolved: json_str_or(v, "resolved", ""),
+        familysearch_id: json_str_or(v, "familysearch_id", ""),
+        memory_id: json_str_or(v, "memory_id", ""),
+        memory_person_id: json_str_or(v, "memory_person_id", ""),
+        source_url: json_str_or(v, "source_url", ""),
+        face,
+        faces,
+        has_box,
+        box_coords,
+        box_units: json_str_or(v, "box_units", ""),
+        source: json_str_or(v, "source", ""),
+    }
+}
+
+pub fn encode_photo_tag(t: PhotoTag, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    let first = true
+    if !t.name.is_empty() {
+        out.push_str("\"name\": ")
+        push_json_str(mut out, t.name)
+        first = false
+    }
+    if !t.resolved.is_empty() {
+        if !first { out.push_str(", ") }
+        out.push_str("\"resolved\": ")
+        push_json_str(mut out, t.resolved)
+        first = false
+    }
+    if !t.familysearch_id.is_empty() {
+        if !first { out.push_str(", ") }
+        out.push_str("\"familysearch_id\": ")
+        push_json_str(mut out, t.familysearch_id)
+        first = false
+    }
+    if !t.memory_id.is_empty() {
+        if !first { out.push_str(", ") }
+        out.push_str("\"memory_id\": ")
+        push_json_str(mut out, t.memory_id)
+        first = false
+    }
+    if !t.memory_person_id.is_empty() {
+        if !first { out.push_str(", ") }
+        out.push_str("\"memory_person_id\": ")
+        push_json_str(mut out, t.memory_person_id)
+        first = false
+    }
+    if !t.source_url.is_empty() {
+        if !first { out.push_str(", ") }
+        out.push_str("\"source_url\": ")
+        push_json_str(mut out, t.source_url)
+        first = false
+    }
+    if t.face is .Some(fid) {
+        if !first { out.push_str(", ") }
+        out.push_str("\"face\": ")
+        out.push_i64(fid)
+        first = false
+    }
+    if !t.faces.is_empty() {
+        if !first { out.push_str(", ") }
+        out.push_str("\"faces\": [")
+        for i in 0..t.faces.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_i64(t.faces[i])
+        }
+        out.push_byte(']')
+        first = false
+    }
+    if t.has_box {
+        if !first { out.push_str(", ") }
+        out.push_str("\"box\": [")
+        for i in 0..4 {
+            if i > 0 { out.push_str(", ") }
+            push_f64(mut out, t.box_coords[i])
+        }
+        out.push_byte(']')
+        first = false
+    }
+    if !t.box_units.is_empty() {
+        if !first { out.push_str(", ") }
+        out.push_str("\"box_units\": ")
+        push_json_str(mut out, t.box_units)
+        first = false
+    }
+    if !t.source.is_empty() {
+        if !first { out.push_str(", ") }
+        out.push_str("\"source\": ")
+        push_json_str(mut out, t.source)
+    }
+    out.push_byte('}')
+}
+
+pub fn parse_photo_record(v: std.json.Value) -> PhotoRecord {
+    let tags: Vec<PhotoTag> = []
+    if v.get_view("tags") is .Some(tv) {
+        for i in 0..tv.len() {
+            if tv.at_view(i) is .Some(item) {
+                tags.push(parse_photo_tag(item.to_owned()))
+            }
+        }
+    }
+    let fs_tag_count: Option<i64> = if v.get_view("familysearch_tag_count") is .Some(cv) {
+        cv.as_i64()
+    } else {
+        .None
+    }
+    PhotoRecord {
+        path: json_str_or(v, "path", ""),
+        sha256: json_str_or(v, "sha256", ""),
+        batch: json_str_or(v, "batch", ""),
+        order: json_i64_or(v, "order", 0),
+        caption: json_str_or(v, "caption", ""),
+        date: json_str_or(v, "date", ""),
+        date_source: json_str_or(v, "date_source", ""),
+        date_file: json_str_or(v, "date_file", ""),
+        source: json_str_or(v, "source", ""),
+        source_url: json_str_or(v, "source_url", ""),
+        memory_id: json_str_or(v, "memory_id", ""),
+        preview_path: json_str_or(v, "preview_path", ""),
+        original_available: json_bool_or(v, "original_available", true),
+        tags,
+        turned: json_i64_or(v, "turned", 0),
+        run: json_str_or(v, "run", ""),
+        fs_tags_read_at: json_str_or(v, "familysearch_tags_read_at", ""),
+        fs_tag_count,
+    }
+}
+
+pub fn encode_photo_record(p: PhotoRecord, mut out: std.bytes.Bytes) {
+    out.push_str("{\"path\": ")
+    push_json_str(mut out, p.path)
+    out.push_str(", \"sha256\": ")
+    push_json_str(mut out, p.sha256)
+    out.push_str(", \"batch\": ")
+    push_json_str(mut out, p.batch)
+    out.push_str(", \"order\": ")
+    out.push_i64(p.order)
+    out.push_str(", \"caption\": ")
+    push_json_str(mut out, p.caption)
+    out.push_str(", \"date\": ")
+    push_json_str(mut out, p.date)
+    if !p.date_source.is_empty() {
+        out.push_str(", \"date_source\": ")
+        push_json_str(mut out, p.date_source)
+    }
+    if !p.date_file.is_empty() {
+        out.push_str(", \"date_file\": ")
+        push_json_str(mut out, p.date_file)
+    }
+    if !p.source.is_empty() {
+        out.push_str(", \"source\": ")
+        push_json_str(mut out, p.source)
+    }
+    if !p.source_url.is_empty() {
+        out.push_str(", \"source_url\": ")
+        push_json_str(mut out, p.source_url)
+    }
+    if !p.memory_id.is_empty() {
+        out.push_str(", \"memory_id\": ")
+        push_json_str(mut out, p.memory_id)
+    }
+    if !p.preview_path.is_empty() {
+        out.push_str(", \"preview_path\": ")
+        push_json_str(mut out, p.preview_path)
+    }
+    if !p.original_available {
+        out.push_str(", \"original_available\": false")
+    }
+    if !p.tags.is_empty() {
+        out.push_str(", \"tags\": [")
+        for i in 0..p.tags.len() {
+            if i > 0 { out.push_str(", ") }
+            encode_photo_tag(p.tags[i], mut out)
+        }
+        out.push_byte(']')
+    }
+    if p.turned != 0 {
+        out.push_str(", \"turned\": ")
+        out.push_i64(p.turned)
+    }
+    if !p.run.is_empty() {
+        out.push_str(", \"run\": ")
+        push_json_str(mut out, p.run)
+    }
+    if !p.fs_tags_read_at.is_empty() {
+        out.push_str(", \"familysearch_tags_read_at\": ")
+        push_json_str(mut out, p.fs_tags_read_at)
+    }
+    if p.fs_tag_count is .Some(cnt) {
+        out.push_str(", \"familysearch_tag_count\": ")
+        out.push_i64(cnt)
+    }
+    out.push_byte('}')
+}
+
+pub fn encode_photos_json(items: [PhotoRecord]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\n")
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(",\n") }
+        encode_photo_record(items[i], mut out)
+    }
+    out.push_str("\n]\n")
+    out.to_str() ?? "[\n\n]\n"
+}
+
+pub fn parse_photos_json(text: str) -> Vec<PhotoRecord> fails { Error } {
+    let val = std.json.Value.parse(text) catch { e => fail json_err(e) }
+    let out: Vec<PhotoRecord> = []
+    for i in 0..val.len() {
+        if val.at_view(i) is .Some(item) {
+            out.push(parse_photo_record(item.to_owned()))
+        }
+    }
+    out
+}
+
+pub fn save_photos(data_dir: str, items: [PhotoRecord]) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let path = std.path.join(data_dir, "photos.json")
+    let text = encode_photos_json(items)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { e => fail io_err(e) }
+}
+
+pub fn migrate_library(cfg: AppConfig) -> Vec<PhotoRecord> needs { std.sys.Fs } fails { Error } {
+    let index_captions: Map<str, str> = Map.new()
+    let idx_path = std.path.join(cfg.library, "download-index.json")
+    if (std.sys.Fs.exists(idx_path) catch { std.sys.IoError { .. } => false }) {
+        if (try std.sys.Fs.read_text(idx_path)).ok() is .Some(raw) {
+            if (try std.json.Value.parse(raw)).ok() is .Some(arr) {
+                for i in 0..arr.len() {
+                    if arr.at_view(i) is .Some(item) {
+                        let owned = item.to_owned()
+                        let fnm = json_str_or(owned, "filename", "")
+                        let cap = json_str_or(owned, "caption", "").trim()
+                        if !fnm.is_empty() && !cap.is_empty() {
+                            index_captions.insert(move fnm, move cap)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let files = album_files(cfg)?
+    let items: Vec<PhotoRecord> = []
+    for i in 0..files.len() {
+        let rel = files[i].clone()
+        let full = std.path.join(cfg.library, rel)
+        let hash = sha256_file(full)?
+        let cap = index_captions.get_cloned(rel) ?? ""
+        items.push(PhotoRecord {
+            path: move rel,
+            sha256: move hash,
+            batch: cfg.album_name.clone(),
+            order: i.to_i64(),
+            caption: move cap,
+        })
+    }
+    save_photos(cfg.data, items.view_of())?
+    items
+}
+
+pub fn load_photos(cfg: AppConfig) -> Vec<PhotoRecord> needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(cfg.data, "photos.json")
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_err(e) }
+    if !exists {
+        if !cfg.configured { return [] }
+        return migrate_library(cfg)?
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail .Io { message: "$p: $kind" },
+        std.Malformed { .. } => fail .Malformed { message: "photos.json is not valid UTF-8" },
+    }
+    parse_photos_json(text)?
+}
+
+pub fn photos_by_path(items: [PhotoRecord]) -> Map<str, PhotoRecord> {
+    let m: Map<str, PhotoRecord> = Map.new()
+    for p in items {
+        m.insert(p.path.clone(), p.clone())
+    }
+    m
+}
+
+pub fn photos_captions(items: [PhotoRecord]) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for p in items {
+        if !p.caption.is_empty() {
+            m.insert(p.path.clone(), p.caption.clone())
+        }
+    }
+    m
+}
+
+pub fn photos_order(items: [PhotoRecord]) -> Map<str, i64> {
+    let m: Map<str, i64> = Map.new()
+    for p in items {
+        m.insert(p.path.clone(), p.order)
+    }
+    m
+}
+
+// --- faces.json, labels.json, attrs.json, clusters.json ---
+
+pub fn parse_faces_json(text: str) -> Vec<FaceRecord> fails { Error } {
+    let val = std.json.Value.parse(text) catch { e => fail json_err(e) }
+    let out: Vec<FaceRecord> = []
+    for i in 0..val.len() {
+        if val.at_view(i) is .Some(fv) {
+            let owned = fv.to_owned()
+            let bbox: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            if owned.get_view("bbox") is .Some(bv) {
+                for j in 0..std.num.min(4, bv.len()) {
+                    if bv.at_view(j) is .Some(c) {
+                        bbox[j] = c.as_f64() ?? (c.as_i64() ?? 0).to_f64()
+                    }
+                }
+            }
+            out.push(FaceRecord {
+                id: json_i64_or(owned, "id", i.to_i64()),
+                photo: json_str_or(owned, "photo", ""),
+                bbox,
+                size: json_f64_or(owned, "size", 0.0),
+                score: json_f64_or(owned, "score", 0.0),
+                img_w: json_i64_or(owned, "img_w", 0),
+            })
+        }
+    }
+    out
+}
+
+pub fn encode_faces_json(faces: [FaceRecord]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\n")
+    for i in 0..faces.len() {
+        if i > 0 { out.push_str(",\n") }
+        let f = faces[i]
+        out.push_str("{\"id\": ")
+        out.push_i64(f.id)
+        out.push_str(", \"photo\": ")
+        push_json_str(mut out, f.photo)
+        out.push_str(", \"bbox\": [")
+        for j in 0..4 {
+            if j > 0 { out.push_str(", ") }
+            push_f64(mut out, round_dec(f.bbox[j], 1))
+        }
+        out.push_str("], \"size\": ")
+        out.push_i64(std.f64.round(f.size).to_i64())
+        out.push_str(", \"score\": ")
+        push_f64(mut out, round_dec(f.score, 3))
+        if f.img_w > 0 {
+            out.push_str(", \"img_w\": ")
+            out.push_i64(f.img_w)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("\n]\n")
+    out.to_str() ?? "[]\n"
+}
+
+pub fn load_faces(data_dir: str) -> Vec<FaceRecord> needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(data_dir, "faces.json")
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return [] }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail .Io { message: "$p: $kind" },
+        std.Malformed { .. } => fail .Malformed { message: "faces.json not UTF-8" },
+    }
+    parse_faces_json(text)?
+}
+
+pub fn save_faces(data_dir: str, faces: [FaceRecord]) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let path = std.path.join(data_dir, "faces.json")
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encode_faces_json(faces))) catch { e => fail io_err(e) }
+}
+
+pub fn parse_labels_json(text: str) -> LabelsDoc fails { Error } {
+    let val = std.json.Value.parse(text) catch { e => fail json_err(e) }
+    let names: Map<str, str> = Map.new()
+    if val.get_view("names") is .Some(nv) {
+        match nv.to_owned() {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if values[i].as_str() is .Some(s) {
+                        names.insert(keys[i].clone(), move s)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let rejected: Vec<i64> = []
+    if val.get_view("rejected") is .Some(rv) {
+        for i in 0..rv.len() {
+            if rv.at_view(i) is .Some(item) {
+                if item.as_i64() is .Some(n) { rejected.push(n) }
+            }
+        }
+    }
+    let sources: Map<str, str> = Map.new()
+    if val.get_view("sources") is .Some(sv) {
+        match sv.to_owned() {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if values[i].as_str() is .Some(s) {
+                        sources.insert(keys[i].clone(), move s)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let fs_tags: Map<str, std.json.Value> = Map.new()
+    if val.get_view("familysearch_tags") is .Some(fv) {
+        match fv.to_owned() {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    fs_tags.insert(keys[i].clone(), values[i].clone())
+                }
+            },
+            _ => {},
+        }
+    }
+    LabelsDoc { names, rejected, sources, fs_tags }
+}
+
+pub fn encode_labels_json(doc: LabelsDoc) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"names\":{")
+    let first = true
+    for k in doc.names.keys_view() {
+        if doc.names.get_view(k) is .Some(v) {
+            if !first { out.push_byte(',') }
+            push_json_str(mut out, k)
+            out.push_byte(':')
+            push_json_str(mut out, v.to_owned())
+            first = false
+        }
+    }
+    out.push_str("},\"rejected\":[")
+    for i in 0..doc.rejected.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_i64(doc.rejected[i])
+    }
+    out.push_byte(']')
+    if doc.sources.len() > 0 {
+        out.push_str(",\"sources\":{")
+        let sf = true
+        for k in doc.sources.keys_view() {
+            if doc.sources.get_view(k) is .Some(v) {
+                if !sf { out.push_byte(',') }
+                push_json_str(mut out, k)
+                out.push_byte(':')
+                push_json_str(mut out, v.to_owned())
+                sf = false
+            }
+        }
+        out.push_byte('}')
+    }
+    if doc.fs_tags.len() > 0 {
+        out.push_str(",\"familysearch_tags\":{")
+        let ff = true
+        for k in doc.fs_tags.keys_view() {
+            if doc.fs_tags.get_view(k) is .Some(v) {
+                if !ff { out.push_byte(',') }
+                push_json_str(mut out, k)
+                out.push_byte(':')
+                out.push_str(v.to_owned().encode())
+                ff = false
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    let compact = out.to_str() ?? "{\"names\":{},\"rejected\":[]}"
+    std.json.format_pretty_with(compact, std.json.PrettyOptions { indent: 1 }) catch { std.json.Bad { .. } => compact }
+}
+
+pub fn load_labels(data_dir: str) -> LabelsDoc needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(data_dir, "labels.json")
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return LabelsDoc {} }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail .Io { message: "$p: $kind" },
+        std.Malformed { .. } => fail .Malformed { message: "labels.json not UTF-8" },
+    }
+    parse_labels_json(text)?
+}
+
+pub fn save_labels(data_dir: str, doc: LabelsDoc) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let path = std.path.join(data_dir, "labels.json")
+    let text = encode_labels_json(doc)
+    std.sys.Fs.write_durable(path, std.bytes.of_str(text), std.os.SyncMode.Ordered) catch { e => fail io_err(e) }
+}
+
+pub fn parse_attrs_json(text: str) -> Map<str, FaceAttr> fails { Error } {
+    let val = std.json.Value.parse(text) catch { e => fail json_err(e) }
+    let out: Map<str, FaceAttr> = Map.new()
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let av = values[i]
+                let has_age = false
+                let age = 0.0
+                if av.get_view("age") is .Some(v) {
+                    if !v.is_null() && !v.is_bool() {
+                        if v.as_f64() is .Some(f) {
+                            has_age = true
+                            age = f
+                        } else if v.as_i64() is .Some(n) {
+                            has_age = true
+                            age = n.to_f64()
+                        }
+                    }
+                }
+                let has_mivolo = false
+                let age_mivolo = 0.0
+                if av.get_view("age_mivolo") is .Some(v) {
+                    if !v.is_null() && !v.is_bool() {
+                        if v.as_f64() is .Some(f) { has_mivolo = true; age_mivolo = f }
+                        else if v.as_i64() is .Some(n) { has_mivolo = true; age_mivolo = n.to_f64() }
+                    }
+                }
+                let has_clip = false
+                let age_clip = 0.0
+                if av.get_view("age_clip") is .Some(v) {
+                    if v.as_f64() is .Some(f) { has_clip = true; age_clip = f }
+                }
+                let has_ff = false
+                let age_ff = 0.0
+                if av.get_view("age_ff") is .Some(v) {
+                    if v.as_f64() is .Some(f) { has_ff = true; age_ff = f }
+                }
+                let has_kps = false
+                let kps: [[f64; 2]; 5] = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+                if av.get_view("kps") is .Some(kv) {
+                    if kv.is_array() && kv.len() == 5 {
+                        let ok = true
+                        for p in 0..5 {
+                            if kv.at_view(p) is .Some(pt) {
+                                if pt.is_array() && pt.len() == 2 {
+                                    let px = if pt.at_view(0) is .Some(xv) { xv.as_f64() ?? (xv.as_i64() ?? 0).to_f64() } else { ok = false; 0.0 }
+                                    let py = if pt.at_view(1) is .Some(yv) { yv.as_f64() ?? (yv.as_i64() ?? 0).to_f64() } else { ok = false; 0.0 }
+                                    kps[p] = [px, py]
+                                } else { ok = false }
+                            } else { ok = false }
+                        }
+                        has_kps = ok
+                    }
+                }
+                out.insert(keys[i].clone(), FaceAttr {
+                    has_age,
+                    age,
+                    has_age_mivolo: has_mivolo,
+                    age_mivolo,
+                    age_pending: json_bool_or(av, "age_pending", false),
+                    sex: json_str_or(av, "sex", ""),
+                    has_kps,
+                    kps,
+                    frontal: json_bool_or(av, "frontal", false),
+                    sharp: json_f64_or(av, "sharp", 0.0),
+                    bright: json_f64_or(av, "bright", 0.0),
+                    contrast: json_f64_or(av, "contrast", 0.0),
+                    has_age_clip: has_clip,
+                    age_clip,
+                    has_age_ff: has_ff,
+                    age_ff,
+                })
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn encode_attrs_json(attrs: Map<str, FaceAttr>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    for k in attrs.keys_view() {
+        if attrs.get_view(k) is .Some(a) {
+            if !first { out.push_byte(',') }
+            push_json_str(mut out, k)
+            out.push_str(":{")
+            let f2 = true
+            if a.has_age {
+                out.push_str("\"age\":")
+                push_f64(mut out, round_dec(a.age, 1))
+                f2 = false
+            }
+            if a.has_age_mivolo {
+                if !f2 { out.push_byte(',') }
+                out.push_str("\"age_mivolo\":")
+                push_f64(mut out, round_dec(a.age_mivolo, 1))
+                f2 = false
+            }
+            if a.age_pending {
+                if !f2 { out.push_byte(',') }
+                out.push_str("\"age_pending\":true")
+                f2 = false
+            }
+            if !a.sex.is_empty() {
+                if !f2 { out.push_byte(',') }
+                out.push_str("\"sex\":")
+                push_json_str(mut out, a.sex.clone())
+                f2 = false
+            }
+            if a.has_kps {
+                if !f2 { out.push_byte(',') }
+                out.push_str("\"kps\":[")
+                for p in 0..5 {
+                    if p > 0 { out.push_byte(',') }
+                    out.push_byte('[')
+                    push_f64(mut out, round_dec(a.kps[p][0], 1))
+                    out.push_byte(',')
+                    push_f64(mut out, round_dec(a.kps[p][1], 1))
+                    out.push_byte(']')
+                }
+                out.push_byte(']')
+                f2 = false
+            }
+            if !f2 { out.push_byte(',') }
+            out.push_str("\"frontal\":")
+            out.push_str(if a.frontal { "true" } else { "false" })
+            out.push_str(",\"sharp\":")
+            push_f64(mut out, round_dec(a.sharp, 1))
+            out.push_str(",\"bright\":")
+            push_f64(mut out, round_dec(a.bright, 1))
+            out.push_str(",\"contrast\":")
+            push_f64(mut out, round_dec(a.contrast, 1))
+            out.push_byte('}')
+            first = false
+        }
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn load_attrs(data_dir: str) -> Map<str, FaceAttr> needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(data_dir, "attrs.json")
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return Map.new() }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail .Io { message: "$p: $kind" },
+        std.Malformed { .. } => fail .Malformed { message: "attrs.json not UTF-8" },
+    }
+    parse_attrs_json(text)?
+}
+
+pub fn save_attrs(data_dir: str, attrs: Map<str, FaceAttr>) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err(e) }
+    let path = std.path.join(data_dir, "attrs.json")
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encode_attrs_json(attrs))) catch { e => fail io_err(e) }
+}
+
+pub fn parse_clusters_json(text: str) -> ClustersDoc fails { Error } {
+    let val = std.json.Value.parse(text) catch { e => fail json_err(e) }
+    let threshold = json_f64_or(val, "threshold", 0.65)
+    let face_count = json_i64_or(val, "face_count", 0)
+    let clusters: Vec<ClusterEntry> = []
+    if val.get_view("clusters") is .Some(cv) {
+        for i in 0..cv.len() {
+            if cv.at_view(i) is .Some(item) {
+                let owned = item.to_owned()
+                let faces: Vec<i64> = []
+                if owned.get_view("faces") is .Some(fv) {
+                    for j in 0..fv.len() {
+                        if fv.at_view(j) is .Some(x) {
+                            if x.as_i64() is .Some(n) { faces.push(n) }
+                        }
+                    }
+                }
+                let sims: Vec<f64> = []
+                if owned.get_view("sims") is .Some(sv) {
+                    for j in 0..sv.len() {
+                        if sv.at_view(j) is .Some(x) {
+                            sims.push(x.as_f64() ?? (x.as_i64() ?? 0).to_f64())
+                        }
+                    }
+                }
+                let hints: Vec<ClusterHint> = []
+                if owned.get_view("hints") is .Some(hv) {
+                    for j in 0..hv.len() {
+                        if hv.at_view(j) is .Some(pair) {
+                            if pair.is_array() && pair.len() >= 2 {
+                                let nm = if pair.at_view(0) is .Some(a) { a.as_str() ?? "" } else { "" }
+                                let cnt = if pair.at_view(1) is .Some(b) { b.as_i64() ?? 0 } else { 0 }
+                                if !nm.is_empty() { hints.push(ClusterHint { name: nm, count: cnt }) }
+                            }
+                        }
+                    }
+                }
+                clusters.push(ClusterEntry {
+                    id: json_i64_or(owned, "id", i.to_i64()),
+                    faces,
+                    sims,
+                    photos: json_i64_or(owned, "photos", 0),
+                    captioned: json_i64_or(owned, "captioned", 0),
+                    hints,
+                })
+            }
+        }
+    }
+    let unclustered: Vec<i64> = []
+    if val.get_view("unclustered") is .Some(uv) {
+        for i in 0..uv.len() {
+            if uv.at_view(i) is .Some(x) {
+                if x.as_i64() is .Some(n) { unclustered.push(n) }
+            }
+        }
+    }
+    ClustersDoc { threshold, face_count, clusters, unclustered }
+}
+
+pub fn encode_clusters_json(doc: ClustersDoc) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"threshold\":")
+    push_f64(mut out, doc.threshold)
+    out.push_str(",\"face_count\":")
+    out.push_i64(doc.face_count)
+    out.push_str(",\"clusters\":[")
+    for i in 0..doc.clusters.len() {
+        if i > 0 { out.push_byte(',') }
+        let c = doc.clusters[i]
+        out.push_str("{\"id\":")
+        out.push_i64(c.id)
+        out.push_str(",\"faces\":[")
+        for j in 0..c.faces.len() {
+            if j > 0 { out.push_byte(',') }
+            out.push_i64(c.faces[j])
+        }
+        out.push_str("],\"sims\":[")
+        for j in 0..c.sims.len() {
+            if j > 0 { out.push_byte(',') }
+            push_f64(mut out, round_dec(c.sims[j], 3))
+        }
+        out.push_str("],\"photos\":")
+        out.push_i64(c.photos)
+        out.push_str(",\"captioned\":")
+        out.push_i64(c.captioned)
+        out.push_str(",\"hints\":[")
+        for j in 0..c.hints.len() {
+            if j > 0 { out.push_byte(',') }
+            out.push_byte('[')
+            push_json_str(mut out, c.hints[j].name)
+            out.push_byte(',')
+            out.push_i64(c.hints[j].count)
+            out.push_byte(']')
+        }
+        out.push_str("]}")
+    }
+    out.push_str("],\"unclustered\":[")
+    for i in 0..doc.unclustered.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_i64(doc.unclustered[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn load_clusters(data_dir: str) -> ClustersDoc needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(data_dir, "clusters.json")
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return ClustersDoc {} }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => fail .Io { message: "$p: $kind" },
+        std.Malformed { .. } => fail .Malformed { message: "clusters.json not UTF-8" },
+    }
+    parse_clusters_json(text)?
+}
+
+pub fn save_clusters(path: str, doc: ClustersDoc) needs { std.sys.Fs } fails { Error } {
+    if std.path.parent_view(path) is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent.to_owned()) catch { e => fail io_err(e) }
+        }
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encode_clusters_json(doc))) catch { e => fail io_err(e) }
+}

@@ -1,12 +1,9 @@
-# Python
-__pycache__/
-*.py[oc]
+# Blood build artifacts
+/family-faces
+.blood-db/
 build/
 dist/
-wheels/
-*.egg-info
-.venv
-.venv-*
+*.o
 
 # Your photos and everything the app learns from them stay out of the repo
 data/
@@ -27,10 +24,3 @@ originals_before_rotation/
 # Local tools
 .impeccable/
 .DS_Store
-
-# Demo library tooling
-node_modules/
-
-# FamilySearch bridge
-familysearch-bridge/build/
-.familysearch-mcp/

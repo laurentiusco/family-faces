@@ -1,0 +1,468 @@
+namespace ff.ml
+
+// Hierarchical Agglomerative Clustering (cosine distance, average linkage / UPGMA via
+// O(N^2) Nearest-Neighbor Chain), caption name hints with lift > 1.5, branch-scoped group
+// cache, and group splitting (parity with `cluster.py`, `matching_groups.py`, `api_naming.py`).
+
+pub const DEFAULT_CLUSTER_THRESHOLD: f64 = 0.65
+pub const CLUSTER_MIN_SCORE: f64 = 0.6
+pub const CLUSTER_MIN_SIZE: f64 = 40.0
+
+priv fn is_stopword(w: str) -> bool {
+    match w {
+        "The" | "And" | "For" | "With" | "From" | "This" | "That" | "These" | "Those"
+        | "Here" | "There" | "Where" | "When" | "What" | "Who" | "How" | "Our" | "Their"
+        | "His" | "Her" | "Its" | "Your" | "My" | "All" | "Some" | "One" | "Two" | "Three"
+        | "Four" | "Five" | "New" | "Old" | "Big" | "Little" | "First" | "Last" | "Day"
+        | "Night" | "Morning" | "Evening" | "Home" | "House" | "Family" | "Photo" | "Picture"
+        | "Album" | "Page" | "Christmas" | "Easter" | "Thanksgiving" | "Birthday" | "Wedding"
+        | "Summer" | "Winter" | "Spring" | "Fall" | "Autumn" | "January" | "February" | "March"
+        | "April" | "May" | "June" | "July" | "August" | "September" | "October" | "November"
+        | "December" | "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday"
+        | "Sunday" | "Front" | "Back" | "Left" | "Right" | "Top" | "Bottom" | "Center"
+        | "Standing" | "Sitting" | "Seated" | "Holding" | "Wearing" | "Taken" | "About"
+        | "Circa" | "Near" | "Lake" | "Park" | "Beach" | "Church" | "School" | "Street" => true,
+        _ => false,
+    }
+}
+
+/// Extract capitalized candidate name tokens from a caption (`\b[A-Z][a-zA-Z]+(?:'s)?`, strip `'s`, skip stopwords).
+pub fn caption_names(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let is_alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        if is_alpha {
+            let start = i
+            while i < n {
+                let c = text.byte(i)
+                if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { i += 1 } else { break }
+            }
+            let word = text[start..i].clone()
+            // Skip optional possessive 's
+            if i + 2 <= n && (text.byte(i) == '\'' || text.byte(i) == 0x99u8) && text.byte(i + 1) == 's' {
+                i += 2
+            }
+            if word.len() >= 2 && word.byte(0) >= 'A' && word.byte(0) <= 'Z' && !is_stopword(word) {
+                out.insert(move word)
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// Exact UPGMA (average-linkage agglomerative clustering) with cosine distance and `distance_threshold`.
+/// Uses the classic Nearest-Neighbor Chain algorithm (`O(N^2)` time, exact match to `sklearn` average linkage).
+/// Returns cluster label `0..K-1` for each item `0..n-1`.
+pub fn agglomerative_average_cosine(emb: ff.core.Float32Matrix, face_ids: [i64], threshold: f64) -> Vec<u64> {
+    let n = face_ids.len()
+    if n == 0 { return [] }
+    if n == 1 { return [0] }
+
+    // Precompute unit-normalized f64 vectors for exact cosine distances `1 - dot`
+    let cols = emb.cols
+    let unit = Vec.with_capacity<f64>(n * cols)
+    for i in 0..n {
+        let fid = face_ids[i].to_u64()
+        let row = emb.row_view(fid)
+        let norm = l2_norm_f32(row)
+        let inv = if norm > 1e-12 { 1.0 / norm } else { 0.0 }
+        for c in 0..cols {
+            unit.push(row[c].to_f64() * inv)
+        }
+    }
+
+    // Active clusters 0..n-1; distance matrix stored symmetrically in flat n*n f64 array
+    let dist = Vec.filled<f64>(n * n, 0.0)
+    for i in 0..n {
+        let bi = i * cols
+        for j in (i + 1)..n {
+            let bj = j * cols
+            let dot = 0.0
+            for c in 0..cols {
+                dot += unit[bi + c] * unit[bj + c]
+            }
+            let d = std.num.max(0.0, 1.0 - dot)
+            dist[i * n + j] = d
+            dist[j * n + i] = d
+        }
+    }
+
+    let active = Vec.filled<bool>(n, true)
+    let sizes = Vec.filled<u64>(n, 1)
+    let parent = Vec.with_capacity<u64>(n)
+    for i in 0..n { parent.push(i) }
+    let active_count = n
+
+    let chain: Vec<u64> = []
+
+    while active_count > 1 {
+        if chain.is_empty() {
+            for i in 0..n {
+                if active[i] { chain.push(i); break }
+            }
+        }
+        let cur = chain[chain.len() - 1]
+        // Find nearest active neighbor to `cur`
+        let best_nb = cur
+        let best_d = 1e30
+        let base_cur = cur * n
+        for j in 0..n {
+            if !active[j] || j == cur { continue }
+            let d = dist[base_cur + j]
+            if d < best_d {
+                best_d = d
+                best_nb = j
+            }
+        }
+        if best_nb == cur { break }
+
+        // Check if `best_nb` is already the predecessor in the chain (reciprocal nearest neighbors)
+        if chain.len() >= 2 && chain[chain.len() - 2] == best_nb {
+            if best_d >= threshold {
+                // In UPGMA (reducible linkage), if a reciprocal nearest pair has d >= threshold,
+                // every remaining pair involving them also has d >= threshold; stop merging this pair
+                // by marking the smaller-index one done if all neighbors >= threshold.
+                // Check global minimum among active pairs? No: because average linkage is monotonic
+                // (d(A U B, C) >= min(d(A, C), d(B, C))), a reciprocal pair with d >= threshold
+                // can NEVER merge with anything below threshold! Remove both from active set.
+                let _ = chain.pop() ?? 0
+                let _ = chain.pop() ?? 0
+                active[cur] = false
+                active[best_nb] = false
+                active_count -= 2
+                continue
+            }
+
+            // Merge `cur` and `best_nb` into `keep = min(cur, best_nb)`, `drop = max(cur, best_nb)`
+            let _ = chain.pop() ?? 0
+            let _ = chain.pop() ?? 0
+            let (keep, drop) = if cur < best_nb { (cur, best_nb) } else { (best_nb, cur) }
+            let sk = sizes[keep].to_f64()
+            let sd = sizes[drop].to_f64()
+            let inv_sum = 1.0 / (sk + sd)
+
+            for j in 0..n {
+                if !active[j] || j == keep || j == drop { continue }
+                let nd = (sk * dist[keep * n + j] + sd * dist[drop * n + j]) * inv_sum
+                dist[keep * n + j] = nd
+                dist[j * n + keep] = nd
+            }
+            sizes[keep] += sizes[drop]
+            active[drop] = false
+            active_count -= 1
+            // Union-find link: all items whose root is `drop` now point to `keep`
+            for m in 0..n {
+                if parent[m] == drop { parent[m] = keep }
+            }
+        } else {
+            chain.push(best_nb)
+        }
+    }
+
+    // Compress labels to sequential 0..K-1
+    let remap: Map<u64, u64> = Map.new()
+    let labels = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let root = parent[i]
+        let lbl = if remap.get_cloned(root) is .Some(l) {
+            l
+        } else {
+            let nl = remap.len()
+            remap.insert(root, nl)
+            nl
+        }
+        labels.push(lbl)
+    }
+    labels
+}
+
+/// Describe one cluster: unit centroid, per-face similarities sorted descending, photo counts, and caption lift hints.
+pub fn describe_cluster(
+    cluster_id: i64,
+    members: [i64],
+    faces: [ff.core.FaceRecord],
+    emb: ff.core.Float32Matrix,
+    photo_names: Map<str, Set<str>>,
+    global_df: Map<str, u64>,
+    n_captioned: u64,
+) -> ff.core.ClusterEntry {
+    let centroid = mean_unit_embedding(emb.clone(), members)
+    let scored: Vec<(i64, f64)> = []
+    for fid in members {
+        let s = if centroid is .Some(c) {
+            let row = emb.row_view(fid.to_u64())
+            let acc = 0.0
+            for k in 0..std.num.min(row.len(), c.len()) {
+                acc += row[k].to_f64() * c[k]
+            }
+            acc
+        } else {
+            0.0
+        }
+        scored.push((fid, s))
+    }
+    scored.sort_by { a, b =>
+        if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) }
+    }
+    let out_faces: Vec<i64> = []
+    let out_sims: Vec<f64> = []
+    let uniq_photos: Set<str> = Set.new()
+    for p in scored {
+        out_faces.push(p.0)
+        out_sims.push(ff.core.round_dec(p.1, 3))
+        if p.0 >= 0 && p.0.to_u64() < faces.len() {
+            uniq_photos.insert(faces[p.0.to_u64()].photo.clone())
+        }
+    }
+
+    let capped_count: u64 = 0
+    let df: Map<str, u64> = Map.new()
+    for ppath in uniq_photos.items_view() {
+        if photo_names.get_view(ppath) is .Some(names) {
+            capped_count += 1
+            for nm in names.items_view() {
+                let c = df.get_cloned(nm) ?? 0
+                df.insert(nm.clone(), c + 1)
+            }
+        }
+    }
+
+    let hint_rows: Vec<(str, i64, f64)> = []
+    if capped_count > 0 && n_captioned > 0 {
+        let nf = n_captioned.to_f64()
+        let cf = capped_count.to_f64()
+        for nm in df.keys_view() {
+            let k = df.get_cloned(nm) ?? 0
+            let g = global_df.get_cloned(nm) ?? 1
+            let lift = (k.to_f64() / cf) / (g.to_f64() / nf)
+            if lift > 1.5 {
+                let rank = k.to_f64() * std.f64.ln(lift)
+                hint_rows.push((nm.clone(), k.to_i64(), rank))
+            }
+        }
+    }
+    hint_rows.sort_by { a, b =>
+        if a.2 > b.2 { .Less } else if a.2 < b.2 { .Greater } else { a.0.cmp(b.0) }
+    }
+    let hints: Vec<ff.core.ClusterHint> = []
+    for i in 0..std.num.min(4, hint_rows.len()) {
+        hints.push(ff.core.ClusterHint { name: hint_rows[i].0.clone(), count: hint_rows[i].1 })
+    }
+
+    ff.core.ClusterEntry {
+        id: cluster_id,
+        faces: move out_faces,
+        sims: move out_sims,
+        photos: uniq_photos.len().to_i64(),
+        captioned: capped_count.to_i64(),
+        hints: move hints,
+    }
+}
+
+/// Build clusters over eligible, unnamed faces meeting `score >= 0.6` and `size >= 40` (parity with `cluster.build`).
+pub fn build_clusters(
+    faces: [ff.core.FaceRecord],
+    emb: ff.core.Float32Matrix,
+    captions: Map<str, str>,
+    named_or_excluded: Set<i64>,
+    scope: ff.fs.MatchingScope,
+    threshold: f64,
+) -> ff.core.ClustersDoc {
+    let eligible: Set<i64> = Set.new()
+    let to_cluster: Vec<i64> = []
+    for f in faces {
+        if !scope.allows_face(f) { continue }
+        eligible.insert(f.id)
+        if f.score >= CLUSTER_MIN_SCORE && f.size >= CLUSTER_MIN_SIZE && !named_or_excluded.contains(f.id)
+            && f.id >= 0 && f.id.to_u64() < emb.rows {
+            to_cluster.push(f.id)
+        }
+    }
+
+    // Build filtered caption name tables
+    let photo_names: Map<str, Set<str>> = Map.new()
+    let global_df: Map<str, u64> = Map.new()
+    for p in captions.keys_view() {
+        if scope.source_paths.contains(p) && !scope.allowed_paths.contains(p) { continue }
+        if captions.get_view(p) is .Some(cap) {
+            let names = caption_names(cap.to_owned())
+            if names.len() > 0 {
+                for nm in names.items_view() {
+                    let c = global_df.get_cloned(nm) ?? 0
+                    global_df.insert(nm.clone(), c + 1)
+                }
+                photo_names.insert(p.clone(), move names)
+            }
+        }
+    }
+    let n_captioned = photo_names.len()
+
+    let lbls = agglomerative_average_cosine(emb.clone(), to_cluster.view_of(), threshold)
+    let groups: Map<u64, Vec<i64>> = Map.new()
+    for i in 0..to_cluster.len() {
+        let g = lbls[i]
+        let v = groups.get_cloned(g) ?? []
+        v.push(to_cluster[i])
+        groups.insert(g, move v)
+    }
+
+    let clusters: Vec<ff.core.ClusterEntry> = []
+    let clustered: Set<i64> = Set.new()
+    for g in groups.keys_view() {
+        if groups.get_cloned(g) is .Some(members) {
+            if members.len() < 2 { continue }
+            for fid in members { clustered.insert(fid) }
+            clusters.push(describe_cluster(0, members.view_of(), faces, emb, photo_names, global_df, n_captioned))
+        }
+    }
+    clusters.sort_by { a, b =>
+        let c = b.faces.len().cmp(a.faces.len())
+        if c is .Equal {
+            let fa = if !a.faces.is_empty() { a.faces[0] } else { 0 }
+            let fb = if !b.faces.is_empty() { b.faces[0] } else { 0 }
+            fa.cmp(fb)
+        } else { c }
+    }
+    for i in 0..clusters.len() {
+        clusters[i].id = i.to_i64()
+    }
+
+    let unclustered: Vec<i64> = []
+    for f in faces {
+        if eligible.contains(f.id) && !clustered.contains(f.id) && !named_or_excluded.contains(f.id) {
+            unclustered.push(f.id)
+        }
+    }
+
+    ff.core.ClustersDoc {
+        threshold,
+        face_count: faces.len().to_i64(),
+        clusters,
+        unclustered,
+    }
+}
+
+/// Compute branch-scoped matching-groups cache filename `<data>/matching-groups/<branch>-<sha256[:20]>.json`.
+pub fn matching_groups_cache_path(
+    data_dir: str,
+    scope: ff.fs.MatchingScope,
+    face_count: i64,
+    emb_mtime_ns: i64,
+    threshold: f64,
+) -> str {
+    let paths: Vec<str> = []
+    for p in scope.allowed_paths.items_view() { paths.push(p.clone()) }
+    paths.sort()
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    buf.push_i64(face_count)
+    buf.push_byte(',')
+    buf.push_i64(emb_mtime_ns)
+    buf.push_byte(',')
+    ff.core.push_f64(mut buf, threshold)
+    buf.push_str(",[")
+    for i in 0..paths.len() {
+        if i > 0 { buf.push_byte(',') }
+        ff.core.push_json_str(mut buf, paths[i])
+    }
+    buf.push_str("]]")
+    let key = ff.core.sha256_hex(buf.view_of())[0..20].clone()
+    std.path.join(std.path.join(data_dir, "matching-groups"), "${scope.branch}-${key}.json")
+}
+
+/// Split selected faces out of their current cluster(s) into a new cluster (parity with `api_naming.py:/api/naming/split`).
+pub fn split_cluster(
+    doc_in: ff.core.ClustersDoc,
+    chosen_ids: [i64],
+    faces: [ff.core.FaceRecord],
+    emb: ff.core.Float32Matrix,
+    captions: Map<str, str>,
+) -> (ff.core.ClustersDoc, i64, u64) fails { ff.core.Error } {
+    if chosen_ids.is_empty() || chosen_ids.len() > 5000 {
+        fail .Invalid { message: "Select between 1 and 5,000 faces to split." }
+    }
+    let chosen: Set<i64> = Set.new()
+    for fid in chosen_ids {
+        if fid < 0 || fid.to_u64() >= faces.len() {
+            fail .Invalid { message: "Face ID $fid out of range." }
+        }
+        chosen.insert(fid)
+    }
+
+    let photo_names: Map<str, Set<str>> = Map.new()
+    let global_df: Map<str, u64> = Map.new()
+    for p in captions.keys_view() {
+        if captions.get_view(p) is .Some(cap) {
+            let names = caption_names(cap.to_owned())
+            if names.len() > 0 {
+                for nm in names.items_view() {
+                    let c = global_df.get_cloned(nm) ?? 0
+                    global_df.insert(nm.clone(), c + 1)
+                }
+                photo_names.insert(p.clone(), move names)
+            }
+        }
+    }
+    let n_captioned = photo_names.len()
+
+    let touched_indices: Vec<u64> = []
+    let extracted: Vec<i64> = []
+    let max_id: i64 = -1
+    for i in 0..doc_in.clusters.len() {
+        if doc_in.clusters[i].id > max_id { max_id = doc_in.clusters[i].id }
+        let hit = false
+        for fid in doc_in.clusters[i].faces {
+            if chosen.contains(fid) {
+                hit = true
+                if !extracted.contains(fid) { extracted.push(fid) }
+            }
+        }
+        if hit { touched_indices.push(i) }
+    }
+    if extracted.is_empty() {
+        fail .Invalid { message: "None of the selected faces are in a group." }
+    }
+    if touched_indices.len() == 1 && extracted.len() == doc_in.clusters[touched_indices[0]].faces.len() {
+        fail .Invalid { message: "All faces in that group are already selected." }
+    }
+
+    let touched_set: Set<u64> = Set.new()
+    for idx in touched_indices { touched_set.insert(idx) }
+
+    let new_clusters: Vec<ff.core.ClusterEntry> = []
+    for i in 0..doc_in.clusters.len() {
+        if !touched_set.contains(i) {
+            new_clusters.push(doc_in.clusters[i].clone())
+        } else {
+            let rem: Vec<i64> = []
+            for fid in doc_in.clusters[i].faces {
+                if !chosen.contains(fid) { rem.push(fid) }
+            }
+            if !rem.is_empty() {
+                new_clusters.push(describe_cluster(
+                    doc_in.clusters[i].id,
+                    rem.view_of(),
+                    faces,
+                    emb,
+                    photo_names,
+                    global_df,
+                    n_captioned,
+                ))
+            }
+        }
+    }
+    let new_id = max_id + 1
+    new_clusters.push(describe_cluster(new_id, extracted.view_of(), faces, emb, photo_names, global_df, n_captioned))
+    let out = ff.core.ClustersDoc {
+        threshold: doc_in.threshold,
+        face_count: doc_in.face_count,
+        clusters: move new_clusters,
+        unclustered: doc_in.unclustered.clone(),
+    }
+    (out, new_id, extracted.len())
+}

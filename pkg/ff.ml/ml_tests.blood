@@ -1,0 +1,181 @@
+namespace ff.ml
+
+// Comprehensive tests for pkg/ff.ml (matching test_matching_groups.py, test_person_matches.py,
+// test_face_similarity.py, plus Umeyama SVD, CIELAB, clustering, Bayesian dating, duplicates,
+// search, UMAP, and Delaunay triangulation).
+
+priv fn make_unit_vec(vals: [f32]) -> Vec<f32> {
+    l2_normalize_f32(vals)
+}
+
+test "umeyama similarity recovers exact rotation, scale, and translation" {
+    // Rotate 30 deg, scale 2.0, translate (15, -7)
+    let rad = 30.0 * 3.141592653589793 / 180.0
+    let (s, c) = std.f64.sin_cos(rad)
+    let dst: [[f64; 2]; 5] = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+    for i in 0..5 {
+        let x = ARCFACE_DST[i][0]
+        let y = ARCFACE_DST[i][1]
+        dst[i] = [2.0 * (c * x - s * y) + 15.0, 2.0 * (s * x + c * y) - 7.0]
+    }
+    let .Some(m) = estimate_similarity_umeyama(ARCFACE_DST, dst) else { assert false; return }
+    for i in 0..5 {
+        let (px, py) = m.apply(ARCFACE_DST[i][0], ARCFACE_DST[i][1])
+        assert std.f64.abs(px - dst[i][0]) < 1e-6
+        assert std.f64.abs(py - dst[i][1]) < 1e-6
+    }
+}
+
+test "srgb <-> cielab round-trip accuracy" {
+    let samples: [[f64; 3]; 4] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        [0.75, 0.42, 0.28],
+        [0.15, 0.65, 0.90],
+    ]
+    for s in samples {
+        let (l, a, b) = srgb_to_lab(s[0], s[1], s[2])
+        let (r, g, bl) = lab_to_srgb(l, a, b)
+        assert std.f64.abs(r - s[0]) < 1e-4
+        assert std.f64.abs(g - s[1]) < 1e-4
+        assert std.f64.abs(bl - s[2]) < 1e-4
+    }
+}
+
+test "agglomerative cosine average linkage clusters identical groups and leaves outliers unclustered" {
+    let emb = ff.core.Float32Matrix.empty(4)
+    emb.push_row(make_unit_vec([1.0f32, 0.05f32, 0.0f32, 0.0f32]))?
+    emb.push_row(make_unit_vec([0.99f32, 0.08f32, 0.0f32, 0.0f32]))?
+    emb.push_row(make_unit_vec([0.0f32, 0.0f32, 1.0f32, 0.02f32]))?
+    emb.push_row(make_unit_vec([0.0f32, 0.0f32, 0.98f32, 0.06f32]))?
+    emb.push_row(make_unit_vec([0.0f32, 1.0f32, 0.0f32, 0.0f32]))? // outlier
+
+    let faces: Vec<ff.core.FaceRecord> = [
+        ff.core.FaceRecord { id: 0, photo: "a1.jpg", size: 80.0, score: 0.9 },
+        ff.core.FaceRecord { id: 1, photo: "a2.jpg", size: 80.0, score: 0.9 },
+        ff.core.FaceRecord { id: 2, photo: "b1.jpg", size: 80.0, score: 0.9 },
+        ff.core.FaceRecord { id: 3, photo: "b2.jpg", size: 80.0, score: 0.9 },
+        ff.core.FaceRecord { id: 4, photo: "c1.jpg", size: 80.0, score: 0.9 },
+    ]
+    let caps: Map<str, str> = Map.new()
+    caps.insert("a1.jpg", "Alice at the reunion")
+    caps.insert("a2.jpg", "Alice smiling")
+    caps.insert("b1.jpg", "Bob on vacation")
+    caps.insert("b2.jpg", "Bob fishing")
+
+    let scope = ff.fs.MatchingScope { branch: "all" }
+    let doc = build_clusters(faces.view_of(), emb.clone(), caps.clone(), Set.new(), scope, 0.65)
+    assert doc.clusters.len() == 2
+    assert doc.unclustered.len() == 1 && doc.unclustered[0] == 4
+
+    // Split face 0 out of its cluster
+    let (split_doc, new_id, moved) = split_cluster(doc, [0], faces.view_of(), emb, caps)?
+    assert moved == 1 && new_id == 2 && split_doc.clusters.len() == 3
+}
+
+test "face_similarity respects age windows, clear quality gate, and per-photo sharpest dedup" {
+    let emb = ff.core.Float32Matrix.empty(3)
+    emb.push_row(make_unit_vec([1.0f32, 0.0f32, 0.0f32]))? // 0: Ref age 30
+    emb.push_row(make_unit_vec([0.95f32, 0.31f32, 0.0f32]))? // 1: Kid age 6 (high sim)
+    emb.push_row(make_unit_vec([0.2f32, 0.98f32, 0.0f32]))? // 2: Adult age 40 (outside 0..9)
+
+    let photos: Vec<ff.core.PhotoRecord> = [
+        ff.core.PhotoRecord { path: "p0.jpg" },
+        ff.core.PhotoRecord { path: "p1.jpg" },
+        ff.core.PhotoRecord { path: "p2.jpg" },
+    ]
+    let faces: Vec<ff.core.FaceRecord> = [
+        ff.core.FaceRecord { id: 0, photo: "p0.jpg", size: 100.0, score: 0.95 },
+        ff.core.FaceRecord { id: 1, photo: "p1.jpg", size: 100.0, score: 0.95 },
+        ff.core.FaceRecord { id: 2, photo: "p2.jpg", size: 100.0, score: 0.95 },
+    ]
+    let attrs: Map<str, ff.core.FaceAttr> = Map.new()
+    attrs.insert("0", ff.core.FaceAttr { has_age: true, age: 30.0, frontal: true, sharp: 50.0, bright: 120.0, contrast: 45.0 })
+    attrs.insert("1", ff.core.FaceAttr { has_age: true, age: 6.0, frontal: true, sharp: 50.0, bright: 120.0, contrast: 45.0 })
+    attrs.insert("2", ff.core.FaceAttr { has_age: true, age: 40.0, frontal: true, sharp: 50.0, bright: 120.0, contrast: 45.0 })
+
+    let labels = ff.core.LabelsDoc {}
+    labels.names.insert("0", "Reference")
+    labels.names.insert("1", "Young Match")
+    labels.names.insert("2", "Older Other")
+
+    let res = compute_face_similarity(
+        FaceSimilarityQuery { name: "Reference", age_min: 0, age_max: 9 },
+        photos.view_of(),
+        faces.view_of(),
+        emb,
+        attrs,
+        labels,
+        ff.fs.MatchingScope { branch: "all" },
+        Set.new(),
+    )?
+    assert res.has_reference && res.total == 1
+    assert res.results[0].name == "Young Match" && res.results[0].similarity > 0.9
+}
+
+test "person_matches ranks strongest face per unlinked photo and excludes linked photos" {
+    let emb = ff.core.Float32Matrix.empty(3)
+    emb.push_row(make_unit_vec([1.0f32, 0.0f32, 0.0f32]))? // 0: named Alice
+    emb.push_row(make_unit_vec([0.9f32, 0.43f32, 0.0f32]))? // 1: unnamed in p2
+    emb.push_row(make_unit_vec([0.99f32, 0.14f32, 0.0f32]))? // 2: unnamed in p2 (stronger)
+    emb.push_row(make_unit_vec([0.98f32, 0.19f32, 0.0f32]))? // 3: unnamed in p1 (already has Alice -> excluded)
+
+    let photos: Vec<ff.core.PhotoRecord> = [
+        ff.core.PhotoRecord { path: "p1.jpg" },
+        ff.core.PhotoRecord { path: "p2.jpg" },
+    ]
+    let faces: Vec<ff.core.FaceRecord> = [
+        ff.core.FaceRecord { id: 0, photo: "p1.jpg" },
+        ff.core.FaceRecord { id: 1, photo: "p2.jpg" },
+        ff.core.FaceRecord { id: 2, photo: "p2.jpg" },
+        ff.core.FaceRecord { id: 3, photo: "p1.jpg" },
+    ]
+    let labels = ff.core.LabelsDoc {}
+    labels.names.insert("0", "Alice")
+
+    let matches = rank_person_matches(
+        "Alice", "album", 0.4, photos.view_of(), faces.view_of(), emb, labels,
+        ff.fs.MatchingScope { branch: "all" }, Set.new(), Set.new(),
+    )?
+    assert matches.len() == 1 && matches[0].face == 2 && matches[0].photo == "p2.jpg"
+}
+
+test "bayesian photo dating combines face ages, birth years, and colour prior" {
+    let obs: Vec<FaceAgeObs> = [
+        FaceAgeObs { name: "Ann", born: 1940, died: .Some(2020), age: 25.0, clear: true, weight: 1.0 },
+    ]
+    let .Some((year, lo, hi, rough, disagree)) = bayesian_face_date_estimate(obs.view_of(), 1940, 2026, "bw") else {
+        assert false; return
+    }
+    assert !disagree && !rough
+    assert year >= 1962 && year <= 1970 && lo <= year && year <= hi
+
+    let hits = parse_caption_years("Reunion early 1970s (1910-1990) about 1972", 2026)
+    assert hits.len() == 2 && hits[0].kind == "decade" && hits[1].year == 1972
+}
+
+test "duplicate detection normalizes reversed names, suffixes, and spelling" {
+    let k1 = parse_name_key("Smith, John, Jr. (ABCD-123)")
+    let k2 = parse_name_key("John Smith Jr.")
+    assert k1.had_fsid && k1.reversed
+    assert k1.spaceless == k2.spaceless && k1.suffixes == k2.suffixes
+    assert edit_distance_bounded("jonathan", "johnathan", 2) == 1
+    assert edit_distance_bounded("alice", "zzzzzz", 2) == 3
+}
+
+test "umap 2d projection and bowyer-watson delaunay triangulation" {
+    let emb = ff.core.Float32Matrix.empty(4)
+    emb.push_row(make_unit_vec([1.0f32, 0.0f32, 0.0f32, 0.0f32]))?
+    emb.push_row(make_unit_vec([0.98f32, 0.1f32, 0.0f32, 0.0f32]))?
+    emb.push_row(make_unit_vec([0.0f32, 0.0f32, 1.0f32, 0.0f32]))?
+    emb.push_row(make_unit_vec([0.0f32, 0.0f32, 0.98f32, 0.1f32]))?
+    let xy = umap_project_2d(emb, 2, 40, 7)
+    assert xy.len() == 4
+    for p in xy {
+        assert p[0] >= 0.0 && p[0] <= 1.0 && p[1] >= 0.0 && p[1] <= 1.0
+    }
+
+    let pts: [[f64; 2]; 5] = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [5.0, 5.0]]
+    let tris = delaunay_2d(pts)
+    assert tris.len() == 4
+}

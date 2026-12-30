@@ -1,0 +1,151 @@
+namespace ff.ort
+
+// Blood C FFI bindings for ONNX Runtime (`csrc/ort_shim.c`) wrapped in a testable
+// `OrtEngine` service with `OrtEngine.Live` (native ONNX Runtime via dlopen) and `OrtEngine.Mock`.
+
+pub extern service OrtSys {
+    fn available() -> i32 = "ff_ort_available";
+    fn last_error(mut buf: [u8]) -> u64 = "ff_ort_last_error";
+    fn session_open(path: [u8], use_coreml: i32, intra_threads: i32) -> u64 = "ff_ort_session_open";
+    fn session_close(handle: u64) = "ff_ort_session_close";
+    fn session_output_count(handle: u64) -> u64 = "ff_ort_session_output_count";
+    fn run_1in(handle: u64, input: [f32], dims: [i64]) -> u64 = "ff_ort_run_1in";
+    fn run_2in(handle: u64, in0: [f32], dims0: [i64], in1: [f32], dims1: [i64]) -> u64 = "ff_ort_run_2in";
+    fn result_tensor_count(res: u64) -> u64 = "ff_ort_result_tensor_count";
+    fn result_tensor_len(res: u64, idx: u64) -> u64 = "ff_ort_result_tensor_len";
+    fn result_copy_f32(res: u64, idx: u64, mut dst: [f32]) -> u64 = "ff_ort_result_copy_f32";
+    fn result_free(res: u64) = "ff_ort_result_free";
+}
+
+pub struct OrtOutputs {
+    pub tensors: Vec<Vec<f32>>
+}
+
+pub service OrtEngine {
+    fn is_available() -> bool;
+    fn open_session(model_path: str, use_coreml: bool, intra_threads: i32) -> u64 fails { ff.core.Error };
+    fn close_session(handle: u64);
+    fn run_1in(handle: u64, input: [f32], dims: [i64]) -> OrtOutputs fails { ff.core.Error };
+    fn run_2in(handle: u64, in0: [f32], dims0: [i64], in1: [f32], dims1: [i64]) -> OrtOutputs fails { ff.core.Error };
+}
+
+priv fn fetch_ort_error() -> str needs { OrtSys } {
+    let buf = Vec.filled<u8>(512, 0u8)
+    let n = OrtSys.last_error(mut buf.view_of_mut())
+    if n == 0 { return "ONNX Runtime call failed" }
+    std.text.from_utf8_lossy(buf.view_of()[0..n])
+}
+
+priv fn unpack_ort_result(res: u64) -> OrtOutputs needs { OrtSys } fails { ff.core.Error } {
+    if res == 0 {
+        fail .Invalid { message: fetch_ort_error() }
+    }
+    defer OrtSys.result_free(res)
+    let count = OrtSys.result_tensor_count(res)
+    let tensors: Vec<Vec<f32>> = []
+    for i in 0..count {
+        let len = OrtSys.result_tensor_len(res, i)
+        let dst = Vec.filled<f32>(len, 0.0f32)
+        if len > 0 {
+            let _ = OrtSys.result_copy_f32(res, i, mut dst.view_of_mut())
+        }
+        tensors.push(move dst)
+    }
+    OrtOutputs { tensors }
+}
+
+pub layer OrtEngine.Live: OrtEngine needs { OrtSys } {
+    fn is_available() -> bool {
+        OrtSys.available() != 0
+    }
+    fn open_session(model_path: str, use_coreml: bool, intra_threads: i32) -> u64 fails { ff.core.Error } {
+        let h = OrtSys.session_open(std.bytes.of_str(model_path), if use_coreml { 1i32 } else { 0i32 }, intra_threads)
+        if h == 0 {
+            fail .Invalid { message: "Could not open ONNX model $model_path: ${fetch_ort_error()}" }
+        }
+        h
+    }
+    fn close_session(handle: u64) {
+        if handle != 0 { OrtSys.session_close(handle) }
+    }
+    fn run_1in(handle: u64, input: [f32], dims: [i64]) -> OrtOutputs fails { ff.core.Error } {
+        let res = OrtSys.run_1in(handle, input, dims)
+        unpack_ort_result(res)?
+    }
+    fn run_2in(handle: u64, in0: [f32], dims0: [i64], in1: [f32], dims1: [i64]) -> OrtOutputs fails { ff.core.Error } {
+        let res = OrtSys.run_2in(handle, in0, dims0, in1, dims1)
+        unpack_ort_result(res)?
+    }
+}
+
+/// Deterministic mock ONNX layer for unit & integration tests without requiring model weights on disk.
+pub layer OrtEngine.Mock: OrtEngine {
+    fn is_available() -> bool { true }
+    fn open_session(model_path: str, _use_coreml: bool, _intra_threads: i32) -> u64 fails { ff.core.Error } {
+        if model_path.contains("det_10g") { 1 }
+        else if model_path.contains("w600k") { 2 }
+        else if model_path.contains("adaface") { 3 }
+        else if model_path.contains("genderage") { 4 }
+        else if model_path.contains("2d106det") { 5 }
+        else if model_path.contains("mivolo") { 6 }
+        else { 99 }
+    }
+    fn close_session(_handle: u64) {}
+    fn run_1in(handle: u64, input: [f32], dims: [i64]) -> OrtOutputs fails { ff.core.Error } {
+        if handle == 2 || handle == 3 {
+            // Deterministic 512-d embedding derived from input mean
+            let sum = 0.0
+            for i in 0..std.num.min(256, input.len()) { sum += input[i].to_f64() }
+            let out = Vec.filled<f32>(512, 0.0f32)
+            out[0] = 1.0f32
+            out[1] = (sum * 0.001).to_f32()
+            return OrtOutputs { tensors: [move out] }
+        }
+        if handle == 4 {
+            // genderage: [female_logit, male_logit, age/100]
+            return OrtOutputs { tensors: [[0.1f32, 0.9f32, 0.34f32]] }
+        }
+        if handle == 5 {
+            // 2d106det: 212 values in [-1, 1]
+            let out = Vec.filled<f32>(212, 0.0f32)
+            return OrtOutputs { tensors: [move out] }
+        }
+        if handle == 1 {
+            // SCRFD 9 output tensors matching dims[2] x dims[3] with 1 centered detection on stride 32
+            let h = if dims.len() >= 4 { dims[2].to_u64() } else { 640 }
+            let w = if dims.len() >= 4 { dims[3].to_u64() } else { 640 }
+            let n8 = (h / 8) * (w / 8) * 2
+            let n16 = (h / 16) * (w / 16) * 2
+            let n32 = (h / 32) * (w / 32) * 2
+            let s8 = Vec.filled<f32>(n8, 0.01f32)
+            let s16 = Vec.filled<f32>(n16, 0.01f32)
+            let s32 = Vec.filled<f32>(n32, 0.01f32)
+            let b8 = Vec.filled<f32>(n8 * 4, 0.0f32)
+            let b16 = Vec.filled<f32>(n16 * 4, 0.0f32)
+            let b32 = Vec.filled<f32>(n32 * 4, 0.0f32)
+            let k8 = Vec.filled<f32>(n8 * 10, 0.0f32)
+            let k16 = Vec.filled<f32>(n16 * 10, 0.0f32)
+            let k32 = Vec.filled<f32>(n32 * 10, 0.0f32)
+            let cy = (h / 32) / 2
+            let cx = (w / 32) / 2
+            let idx = (cy * (w / 32) + cx) * 2
+            if idx < n32 {
+                s32[idx] = 0.92f32
+                b32[idx * 4 + 0] = 3.0f32; b32[idx * 4 + 1] = 3.0f32
+                b32[idx * 4 + 2] = 3.0f32; b32[idx * 4 + 3] = 3.0f32
+                // Upright 5-pt landmarks relative to center
+                k32[idx * 10 + 0] = -1.0f32; k32[idx * 10 + 1] = -1.0f32
+                k32[idx * 10 + 2] = 1.0f32;  k32[idx * 10 + 3] = -1.0f32
+                k32[idx * 10 + 4] = 0.0f32;  k32[idx * 10 + 5] = 0.0f32
+                k32[idx * 10 + 6] = -0.8f32; k32[idx * 10 + 7] = 1.2f32
+                k32[idx * 10 + 8] = 0.8f32;  k32[idx * 10 + 9] = 1.2f32
+            }
+            return OrtOutputs { tensors: [move s8, move s16, move s32, move b8, move b16, move b32, move k8, move k16, move k32] }
+        }
+        OrtOutputs { tensors: [] }
+    }
+    fn run_2in(_handle: u64, _in0: [f32], _dims0: [i64], _in1: [f32], _dims1: [i64]) -> OrtOutputs fails { ff.core.Error } {
+        // MiVOLO v2 mock: raw = -0.25 -> -0.25 * 122 + 61 = 30.5 years
+        OrtOutputs { tensors: [[-0.25f32]] }
+    }
+}

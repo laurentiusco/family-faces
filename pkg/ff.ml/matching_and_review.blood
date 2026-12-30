@@ -1,0 +1,1238 @@
+namespace ff.ml
+
+// Face similarity (age-windowed), person likely matches, suggestions (tag/only/alike),
+// check-names anomaly scoring, and duplicate people / same-photo conflict tools
+// (parity with `api_face_similarity.py`, `api_person_matches.py`, `api_suggest.py`,
+// `api_check.py`, `api_people_tools.py`).
+
+/// Clear front-on face quality predicate (matches `portraits.good` & `api_face_similarity.good`).
+pub fn is_good_portrait_face(face: ff.core.FaceRecord, attr: ff.core.FaceAttr) -> bool {
+    attr.frontal
+        && face.size >= 60.0
+        && face.score >= 0.7
+        && attr.sharp >= 12.0
+        && attr.bright >= 60.0
+        && attr.bright <= 205.0
+        && attr.contrast >= 25.0
+}
+
+// ============================================================================
+// 1. Age-Windowed Face Similarity (`api_face_similarity.py`)
+// ============================================================================
+
+pub struct FaceSimilarityQuery {
+    pub name: str
+    pub candidate: str = ""
+    pub source: str = "album"      // "album" | "familysearch" | "all"
+    pub quality: str = "clear"     // "clear" | "all"
+    pub age_min: i64 = 0
+    pub age_max: i64 = 9
+    pub reference_min: i64 = 0
+    pub reference_max: i64 = 120
+    pub minimum_faces: u64 = 1
+    pub minimum_score_pct: i64 = 0
+    pub offset: u64 = 0
+    pub limit: u64 = 12
+    pub include_hidden: bool = false
+}
+
+pub struct SimilaritySample {
+    pub id: i64
+    pub age: f64
+    pub photo: str
+    pub source: str
+}
+
+pub struct SimilarityRow {
+    pub name: str
+    pub similarity: f64
+    pub faces_used: u64
+    pub samples: Vec<SimilaritySample>
+}
+
+pub struct FaceSimilarityResult {
+    pub has_reference: bool
+    pub reference_name: str
+    pub reference_faces_used: u64
+    pub reference_missing_age: u64
+    pub reference_samples: Vec<SimilaritySample>
+    pub total: u64
+    pub results: Vec<SimilarityRow>
+}
+
+priv fn select_sharpest_per_photo(
+    ids: [i64],
+    faces: [ff.core.FaceRecord],
+    attrs: Map<str, ff.core.FaceAttr>,
+    max_keep: u64,
+) -> Vec<i64> {
+    let ranked: Vec<(i64, f64)> = []
+    for fid in ids {
+        let sharp = if attrs.get_view("$fid") is .Some(a) { a.sharp } else { 0.0 }
+        ranked.push((fid, sharp))
+    }
+    ranked.sort_by { a, b =>
+        if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) }
+    }
+    let seen_photos: Set<str> = Set.new()
+    let out: Vec<i64> = []
+    for r in ranked {
+        if out.len() >= max_keep { break }
+        let p = faces[r.0.to_u64()].photo.clone()
+        if !seen_photos.contains(p) {
+            seen_photos.insert(move p)
+            out.push(r.0)
+        }
+    }
+    out
+}
+
+pub fn compute_face_similarity(
+    query: FaceSimilarityQuery,
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    emb: ff.core.Float32Matrix,
+    attrs: Map<str, ff.core.FaceAttr>,
+    labels: ff.core.LabelsDoc,
+    scope: ff.fs.MatchingScope,
+    hidden: Set<str>,
+) -> FaceSimilarityResult fails { ff.core.Error } {
+    let ref_name = query.name.trim()
+    if ref_name.is_empty() || ref_name.starts_with("_") || ref_name.len() > 200 {
+        fail .Invalid { message: "Choose a saved person." }
+    }
+    let cand_name = query.candidate.trim()
+    if cand_name.starts_with("_") || cand_name.len() > 200 {
+        fail .Invalid { message: "Invalid compare-with name." }
+    }
+    if query.source != "album" && query.source != "familysearch" && query.source != "all" {
+        fail .Invalid { message: "Invalid photo source." }
+    }
+    if query.quality != "clear" && query.quality != "all" {
+        fail .Invalid { message: "Invalid face quality." }
+    }
+    if query.age_min < 0 || query.age_max > 120 || query.age_min > query.age_max {
+        fail .Invalid { message: "Invalid comparison age window." }
+    }
+    if query.reference_min < 0 || query.reference_max > 120 || query.reference_min > query.reference_max {
+        fail .Invalid { message: "Invalid reference age window." }
+    }
+    if query.minimum_faces < 1 || query.minimum_faces > 100 {
+        fail .Invalid { message: "Minimum faces must be 1..100." }
+    }
+    if query.minimum_score_pct < 0 || query.minimum_score_pct > 100 {
+        fail .Invalid { message: "Minimum score must be 0..100." }
+    }
+
+    let is_fs_photo: Map<str, bool> = Map.new()
+    for p in photos { is_fs_photo.insert(p.path.clone(), p.is_familysearch()) }
+
+    let buckets: Map<str, Vec<i64>> = Map.new()
+    let missing_age: Map<str, u64> = Map.new()
+    let limit = std.num.min(faces.len(), emb.rows)
+
+    for fk in labels.names.keys_view() {
+        let .Some(nv) = labels.names.get_view(fk) else { continue }
+        let name = nv.to_owned()
+        if name.is_empty() || name.starts_with("_") { continue }
+        if name != ref_name && !query.include_hidden && hidden.contains(name) { continue }
+        if !cand_name.is_empty() && name != ref_name && name != cand_name { continue }
+        let .Some(fid) = (try std.num.parse_i64(fk)).ok() else { continue }
+        if fid < 0 || fid.to_u64() >= limit { continue }
+        let face = faces[fid.to_u64()]
+        let fs = is_fs_photo.get_cloned(face.photo) ?? false
+        if query.source == "album" && fs { continue }
+        if query.source == "familysearch" && !fs { continue }
+        if fs && !scope.allows_sample(face, name) { continue }
+
+        let attr_opt = attrs.get_view(fk)
+        let valid_age = if attr_opt is .Some(a) {
+            a.has_age && !a.age_pending && std.f64.is_finite(a.age) && a.age >= 0.0 && a.age <= 120.0
+        } else { false }
+        if !valid_age {
+            let mc = missing_age.get_cloned(name) ?? 0
+            missing_age.insert(move name, mc + 1)
+            continue
+        }
+        let .Some(attr) = attr_opt else { continue }
+        if query.quality == "clear" && !is_good_portrait_face(face, attr) { continue }
+
+        let (lo, hi) = if name == ref_name {
+            (query.reference_min.to_f64(), (query.reference_max + 1).to_f64())
+        } else {
+            (query.age_min.to_f64(), (query.age_max + 1).to_f64())
+        }
+        if attr.age < lo || attr.age >= hi { continue }
+        if l2_norm_f32(emb.row_view(fid.to_u64())) <= 1e-8 { continue }
+
+        let v = buckets.get_cloned(name) ?? []
+        v.push(fid)
+        buckets.insert(move name, move v)
+    }
+
+    let ref_ids_raw = buckets.get_cloned(ref_name) ?? []
+    let ref_ids = select_sharpest_per_photo(ref_ids_raw.view_of(), faces, attrs.clone(), 150)
+    let ref_avg_opt = mean_unit_embedding(emb.clone(), ref_ids.view_of())
+
+    let ref_samples: Vec<SimilaritySample> = []
+    for i in 0..std.num.min(4, ref_ids.len()) {
+        let fid = ref_ids[i]
+        let f = faces[fid.to_u64()]
+        let age = if attrs.get_view("$fid") is .Some(a) { ff.core.round_dec(a.age, 1) } else { 0.0 }
+        let fs = is_fs_photo.get_cloned(f.photo) ?? false
+        ref_samples.push(SimilaritySample { id: fid, age, photo: f.photo.clone(), source: if fs { "FamilySearch" } else { "Album" } })
+    }
+
+    let .Some(ref_avg) = ref_avg_opt else {
+        return FaceSimilarityResult {
+            has_reference: false,
+            reference_name: ref_name.clone(),
+            reference_faces_used: 0,
+            reference_missing_age: missing_age.get_cloned(ref_name) ?? 0,
+            reference_samples: [],
+            total: 0,
+            results: [],
+        }
+    }
+
+    let min_sim = query.minimum_score_pct.to_f64() / 100.0
+    let rows: Vec<SimilarityRow> = []
+    for name in buckets.keys_view() {
+        if name == ref_name { continue }
+        let raw = buckets.get_cloned(name) ?? []
+        let sel = select_sharpest_per_photo(raw.view_of(), faces, attrs, 150)
+        if sel.len() < query.minimum_faces { continue }
+        let .Some(other_avg) = mean_unit_embedding(emb, sel.view_of()) else { continue }
+        let sim = std.num.clamp(dot_f64(ref_avg.view_of(), other_avg.view_of()), -1.0, 1.0)
+        if sim < min_sim { continue }
+
+        let samples: Vec<SimilaritySample> = []
+        for i in 0..std.num.min(4, sel.len()) {
+            let fid = sel[i]
+            let f = faces[fid.to_u64()]
+            let age = if attrs.get_view("$fid") is .Some(a) { ff.core.round_dec(a.age, 1) } else { 0.0 }
+            let fs = is_fs_photo.get_cloned(f.photo) ?? false
+            samples.push(SimilaritySample { id: fid, age, photo: f.photo.clone(), source: if fs { "FamilySearch" } else { "Album" } })
+        }
+        rows.push(SimilarityRow {
+            name: name.clone(),
+            similarity: ff.core.round_dec(sim, 5),
+            faces_used: sel.len(),
+            samples: move samples,
+        })
+    }
+
+    rows.sort_by { a, b =>
+        if a.similarity > b.similarity { .Less }
+        else if a.similarity < b.similarity { .Greater }
+        else {
+            let c = ff.core.ascii_lower(a.name).cmp(ff.core.ascii_lower(b.name))
+            if c is .Equal { a.name.cmp(b.name) } else { c }
+        }
+    }
+
+    let total = rows.len()
+    let page: Vec<SimilarityRow> = []
+    if query.offset < total {
+        let end = std.num.min(query.offset + query.limit, total)
+        for i in query.offset..end { page.push(rows[i].clone()) }
+    }
+
+    FaceSimilarityResult {
+        has_reference: true,
+        reference_name: ref_name.clone(),
+        reference_faces_used: ref_ids.len(),
+        reference_missing_age: missing_age.get_cloned(ref_name) ?? 0,
+        reference_samples: move ref_samples,
+        total,
+        results: move page,
+    }
+}
+
+// ============================================================================
+// 2. Likely Unnamed Matches for One Person (`api_person_matches.py`)
+// ============================================================================
+
+pub struct PersonMatchRow {
+    pub face: i64
+    pub photo: str
+    pub score: f64
+    pub source: str
+    pub caption: str
+}
+
+/// Rank strongest unnamed face per unlinked photo for `person_name`.
+pub fn rank_person_matches(
+    person_name: str,
+    source_filter: str,
+    minimum: f64,
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    emb: ff.core.Float32Matrix,
+    labels: ff.core.LabelsDoc,
+    scope: ff.fs.MatchingScope,
+    rejected_for_person: Set<i64>,
+    source_linked_photos: Set<str>,
+) -> Vec<PersonMatchRow> fails { ff.core.Error } {
+    if person_name.trim().is_empty() || person_name.starts_with("_") {
+        fail .Invalid { message: "Invalid person name." }
+    }
+    if source_filter != "album" && source_filter != "familysearch" && source_filter != "all" {
+        fail .Invalid { message: "Invalid source filter." }
+    }
+    if !std.f64.is_finite(minimum) || minimum < 0.0 || minimum > 1.0 {
+        fail .Invalid { message: "Minimum match score must be in [0, 1]." }
+    }
+
+    let photo_by_path: Map<str, ff.core.PhotoRecord> = ff.core.photos_by_path(photos)
+    let limit = std.num.min(faces.len(), emb.rows)
+    let ref_all: Vec<i64> = []
+    let linked_photos = source_linked_photos.clone()
+
+    for fk in labels.names.keys_view() {
+        let .Some(nv) = labels.names.get_view(fk) else { continue }
+        if nv.to_owned() != person_name { continue }
+        let .Some(fid) = (try std.num.parse_i64(fk)).ok() else { continue }
+        if fid < 0 || fid.to_u64() >= limit { continue }
+        let f = faces[fid.to_u64()]
+        linked_photos.insert(f.photo.clone())
+        let is_fs = if photo_by_path.get_view(f.photo) is .Some(p) { p.is_familysearch() } else { false }
+        if !is_fs || scope.allows_sample(f, person_name) {
+            ref_all.push(fid)
+        }
+    }
+    let samples = sample_faces(ref_all.view_of(), 60)
+    if samples.is_empty() { return [] }
+
+    // Best single face per unlinked photo
+    let best_by_photo: Map<str, (f64, i64, bool, str)> = Map.new()
+    for idx in 0..limit {
+        let f = faces[idx]
+        if labels.names.contains("${f.id}") { continue }
+        if rejected_for_person.contains(f.id) { continue }
+        if linked_photos.contains(f.photo) { continue }
+        if !scope.allows_face(f) { continue }
+        let (is_fs, cap) = if photo_by_path.get_view(f.photo) is .Some(p) {
+            (p.is_familysearch(), p.caption.clone())
+        } else {
+            (false, "")
+        }
+        if source_filter == "album" && is_fs { continue }
+        if source_filter == "familysearch" && !is_fs { continue }
+
+        let fv = emb.row_view(idx)
+        let best = -2.0
+        for rid in samples {
+            let s = dot_f32(fv, emb.row_view(rid.to_u64()))
+            if s > best { best = s }
+        }
+        if !std.f64.is_finite(best) || best < minimum { continue }
+        let sim = std.num.min(1.0, best)
+        let replace = if best_by_photo.get_view(f.photo) is .Some(cur) {
+            sim > cur.0 || (sim == cur.0 && f.id < cur.1)
+        } else { true }
+        if replace {
+            best_by_photo.insert(f.photo.clone(), (sim, f.id, is_fs, move cap))
+        }
+    }
+
+    let rows: Vec<PersonMatchRow> = []
+    for ppath in best_by_photo.keys_view() {
+        if best_by_photo.get_cloned(ppath) is .Some(info) {
+            rows.push(PersonMatchRow {
+                face: info.1,
+                photo: ppath.clone(),
+                score: ff.core.round_dec(info.0, 3),
+                source: if info.2 { "FamilySearch" } else { "Album" },
+                caption: info.3,
+            })
+        }
+    }
+    rows.sort_by { a, b =>
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else {
+            let c = a.photo.cmp(b.photo)
+            if c is .Equal { a.face.cmp(b.face) } else { c }
+        }
+    }
+    rows
+}
+
+// ============================================================================
+// 3. Check-Names Anomaly Scoring (`api_check.py`)
+// ============================================================================
+
+pub struct CheckAnomalyRow {
+    pub face: i64
+    pub name: str
+    pub photo: str
+    pub reason: str       // "conflict" | "other" | "weak"
+    pub fit: Option<f64>
+    pub other: f64
+    pub other_name: str
+    pub score: f64
+    pub refs: Vec<i64>
+    pub other_refs: Vec<i64>
+}
+
+/// Find suspicious named faces for people with `>= 3` named faces (parity with `api_check.build`).
+pub fn build_check_anomalies(
+    faces: [ff.core.FaceRecord],
+    emb: ff.core.Float32Matrix,
+    labels: ff.core.LabelsDoc,
+    ok_marks: Map<str, str>,
+) -> Vec<CheckAnomalyRow> {
+    let limit = std.num.min(faces.len(), emb.rows)
+    let by_person: Map<str, Vec<i64>> = Map.new()
+    for fk in labels.names.keys_view() {
+        let .Some(nv) = labels.names.get_view(fk) else { continue }
+        let name = nv.to_owned()
+        if name.is_empty() || name == "_ignore" { continue }
+        let .Some(fid) = (try std.num.parse_i64(fk)).ok() else { continue }
+        if fid < 0 || fid.to_u64() >= limit { continue }
+        let v = by_person.get_cloned(name) ?? []
+        v.push(fid)
+        by_person.insert(move name, move v)
+    }
+
+    let pnames: Vec<str> = []
+    let centroids: Vec<Vec<f64>> = []
+    let refs_map: Map<str, Vec<i64>> = Map.new()
+
+    for n in by_person.keys_view() {
+        let ids = by_person.get_cloned(n) ?? []
+        if ids.len() < 3 { continue }
+        let .Some(cent) = mean_unit_embedding(emb, ids.view_of()) else { continue }
+        pnames.push(n.clone())
+        centroids.push(cent.clone())
+
+        // Top 4 ref faces closest to centroid
+        let scored: Vec<(i64, f64)> = []
+        for fid in ids {
+            let row = emb.row_view(fid.to_u64())
+            let acc = 0.0
+            for c in 0..cent.len() { acc += row[c].to_f64() * cent[c] }
+            scored.push((fid, acc))
+        }
+        scored.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } }
+        let r: Vec<i64> = []
+        for i in 0..std.num.min(4, scored.len()) { r.push(scored[i].0) }
+        refs_map.insert(n.clone(), move r)
+    }
+
+    let out: Vec<CheckAnomalyRow> = []
+    for pi in 0..pnames.len() {
+        let name = pnames[pi]
+        let ids = by_person.get_cloned(name) ?? []
+        let photo_counts: Map<str, u64> = Map.new()
+        for fid in ids {
+            let p = faces[fid.to_u64()].photo
+            photo_counts.insert(p.clone(), (photo_counts.get_cloned(p) ?? 0) + 1)
+        }
+
+        for j in 0..ids.len() {
+            let fid = ids[j]
+            if (ok_marks.get_cloned("$fid") ?? "") == name { continue }
+            let fj = faces[fid.to_u64()]
+            let vj = emb.row_view(fid.to_u64())
+
+            // Same-photo masked similarities against same person's other faces
+            let cross_sims: Vec<f64> = []
+            for k in 0..ids.len() {
+                if k == j { continue }
+                let fid_k = ids[k]
+                if faces[fid_k.to_u64()].photo == fj.photo { continue }
+                cross_sims.push(dot_f32(vj, emb.row_view(fid_k.to_u64())))
+            }
+            let fit_opt: Option<f64> = if cross_sims.is_empty() {
+                .None
+            } else {
+                cross_sims.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+                let top_k = std.num.min(3, cross_sims.len())
+                let sum = 0.0
+                for t in 0..top_k { sum += cross_sims[t] }
+                .Some(sum / top_k.to_f64())
+            }
+
+            // Best similarity to any other person's centroid
+            let best_other = -1.0
+            let best_other_name = ""
+            for oi in 0..pnames.len() {
+                if oi == pi { continue }
+                let oc = centroids[oi]
+                let acc = 0.0
+                for c in 0..oc.len() { acc += vj[c].to_f64() * oc[c] }
+                if acc > best_other {
+                    best_other = acc
+                    best_other_name = pnames[oi].clone()
+                }
+            }
+
+            let conflict = (photo_counts.get_cloned(fj.photo) ?? 0) > 1
+            let flagged = conflict || match fit_opt {
+                .Some(fit) => best_other > fit || fit < 0.30,
+                .None => false,
+            }
+            if !flagged { continue }
+
+            let reason = if conflict {
+                "conflict"
+            } else if fit_opt is .Some(fit) {
+                if best_other > fit { "other" } else { "weak" }
+            } else {
+                "weak"
+            }
+            let fit_eff = fit_opt ?? 0.3
+            let score = ff.core.round_dec(best_other - fit_eff + (if conflict { 0.5 } else { 0.0 }), 3)
+            out.push(CheckAnomalyRow {
+                face: fid,
+                name: name.clone(),
+                photo: fj.photo.clone(),
+                reason,
+                fit: match fit_opt { .Some(v) => .Some(ff.core.round_dec(v, 3)), .None => .None },
+                other: ff.core.round_dec(best_other, 3),
+                other_name: best_other_name.clone(),
+                score,
+                refs: refs_map.get_cloned(name) ?? [],
+                other_refs: refs_map.get_cloned(best_other_name) ?? [],
+            })
+        }
+    }
+
+    out.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.face.cmp(b.face) }
+    }
+    out
+}
+
+// ============================================================================
+// 4. Suggestions Queue: `tag`, `only`, and `alike` batches (`api_suggest.py`)
+// ============================================================================
+
+pub struct SuggestSingle {
+    pub kind: str          // "tag" | "only"
+    pub face: i64
+    pub name: str
+    pub photo: str
+    pub sim: Option<f64>
+    pub best_other_name: str = ""
+    pub best_other_sim: f64 = 0.0
+    pub reason: str
+}
+
+pub struct SuggestBatchFace {
+    pub face: i64
+    pub photo: str
+    pub sim: f64
+    pub sure: bool
+}
+
+pub struct SuggestBatch {
+    pub name: str
+    pub refs: Vec<i64>
+    pub faces: Vec<SuggestBatchFace>
+    pub total: u64
+    pub avg_sim: f64
+}
+
+pub struct SuggestView {
+    pub singles: Vec<SuggestSingle>
+    pub batches: Vec<SuggestBatch>
+    pub tag_count: u64
+    pub only_count: u64
+    pub alike_count: u64
+}
+
+pub fn build_suggestions(
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    emb: ff.core.Float32Matrix,
+    labels: ff.core.LabelsDoc,
+    identities: ff.core.PeopleDoc,
+    scope: ff.fs.MatchingScope,
+    hidden: Set<str>,
+    rejected_pairs: Set<str>, // "${fid}\x00${name}"
+    dimensions: Map<str, (u32, u32)>,
+) -> SuggestView {
+    let limit = std.num.min(faces.len(), emb.rows)
+    // Global prototypes across ALL named people (including hidden & out-of-branch) so a true
+    // match outside the branch prevents offering a runner-up!
+    let all_protos = build_person_prototypes(faces, emb.rows, labels.clone(), .None, Set.new())
+    let pcount = all_protos.names.len()
+
+    let faces_by_photo: Map<str, Vec<ff.core.FaceRecord>> = Map.new()
+    let placed_by_photo: Map<str, Set<str>> = Map.new()
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let list = faces_by_photo.get_cloned(f.photo) ?? []
+        list.push(f.clone())
+        faces_by_photo.insert(f.photo.clone(), move list)
+        if labels.names.get_view("${f.id}") is .Some(nm) {
+            let s = nm.to_owned()
+            if !s.is_empty() && s != "_ignore" {
+                let ps = placed_by_photo.get_cloned(f.photo) ?? Set.new()
+                ps.insert(move s)
+                placed_by_photo.insert(f.photo.clone(), move ps)
+            }
+        }
+    }
+
+    let rejected_face_set: Set<i64> = Set.new()
+    for r in labels.rejected { rejected_face_set.insert(r) }
+
+    let by_id = ff.fs.unique_people_by_id(identities.clone())
+    let by_alias = ff.fs.unique_alias_map(identities.clone())
+
+    // Precompute best & second-best person for every unnamed face
+    let best_idx = Vec.filled<i64>(limit, -1)
+    let best_sim = Vec.filled<f64>(limit, -2.0)
+    let second_sim = Vec.filled<f64>(limit, -2.0)
+    if pcount > 1 {
+        for idx in 0..limit {
+            let f = faces[idx]
+            if labels.names.contains("${f.id}") { continue }
+            let fv = emb.row_view(idx)
+            let b_i: i64 = -1
+            let b_s = -2.0
+            let s_s = -2.0
+            for pi in 0..pcount {
+                let mx = -2.0
+                for rid in all_protos.sample_ids[pi] {
+                    let v = dot_f32(fv, emb.row_view(rid.to_u64()))
+                    if v > mx { mx = v }
+                }
+                if mx > b_s {
+                    s_s = b_s
+                    b_s = mx
+                    b_i = pi.to_i64()
+                } else if mx > s_s {
+                    s_s = mx
+                }
+            }
+            best_idx[idx] = b_i
+            best_sim[idx] = b_s
+            second_sim[idx] = s_s
+        }
+    }
+
+    let singles: Vec<SuggestSingle> = []
+    let used_faces: Set<i64> = Set.new()
+
+    // (a) `tag` suggestions from fractional photo tag boxes
+    for photo in photos {
+        if photo.tags.is_empty() { continue }
+        let .Some(dims) = dimensions.get_cloned(photo.path) else { continue }
+        let wf = dims.0.to_f64()
+        let hf = dims.1.to_f64()
+        if wf <= 0.0 || hf <= 0.0 { continue }
+        let pfaces = faces_by_photo.get_cloned(photo.path) ?? []
+        let placed = placed_by_photo.get_cloned(photo.path) ?? Set.new()
+
+        let cands: Vec<(f64, f64, i64, str)> = []
+        for tag in photo.tags {
+            if !tag.has_box || tag.box_units != "fraction" { continue }
+            let bx1 = tag.box_coords[0]; let by1 = tag.box_coords[1]
+            let bx2 = tag.box_coords[2]; let by2 = tag.box_coords[3]
+            if bx1 < 0.0 || by1 < 0.0 || bx2 > 1.001 || by2 > 1.001 || bx2 <= bx1 || by2 <= by1 { continue }
+
+            let raw_pid = ff.core.ascii_upper(tag.familysearch_id.trim())
+            let person = if !raw_pid.is_empty() && by_id.contains(raw_pid) {
+                by_id.get_cloned(raw_pid) ?? ""
+            } else if !tag.resolved.trim().is_empty() {
+                let r = tag.resolved.trim()
+                by_alias.get_cloned(ff.core.norm_key(r)) ?? r
+            } else { "" }
+            if person.is_empty() || person == "_ignore" || hidden.contains(person) || placed.contains(person) {
+                continue
+            }
+            for f in pfaces {
+                if labels.names.contains("${f.id}") { continue }
+                if rejected_pairs.contains("${f.id}\x00${person}") { continue }
+                if f.img_w > 0 && std.i64.abs(f.img_w - dims.0.to_i64()) > 2 { continue }
+                let fx1 = f.bbox[0] / wf; let fy1 = f.bbox[1] / hf
+                let fx2 = f.bbox[2] / wf; let fy2 = f.bbox[3] / hf
+                let cx = (fx1 + fx2) * 0.5; let cy = (fy1 + fy2) * 0.5
+                let center_in = cx >= bx1 && cx <= bx2 && cy >= by1 && cy <= by2
+                let ix1 = std.num.max(fx1, bx1); let iy1 = std.num.max(fy1, by1)
+                let ix2 = std.num.min(fx2, bx2); let iy2 = std.num.min(fy2, by2)
+                let inter = if ix2 > ix1 && iy2 > iy1 { (ix2 - ix1) * (iy2 - iy1) } else { 0.0 }
+                let union = (fx2 - fx1) * (fy2 - fy1) + (bx2 - bx1) * (by2 - by1) - inter
+                let iou = if union > 0.0 { inter / union } else { 0.0 }
+                if center_in || iou > 0.3 {
+                    cands.push((iou, f.size, f.id, person.clone()))
+                }
+            }
+        }
+        cands.sort_by { a, b =>
+            if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater }
+            else if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater }
+            else { a.2.cmp(b.2) }
+        }
+        let assigned_f: Set<i64> = Set.new()
+        let assigned_p: Set<str> = Set.new()
+        for c in cands {
+            if assigned_f.contains(c.2) || assigned_p.contains(c.3) { continue }
+            assigned_f.insert(c.2)
+            assigned_p.insert(c.3.clone())
+            used_faces.insert(c.2)
+            let (sim_opt, bname, bsim) = verify_single_face(emb, c.2, c.3, all_protos)
+            singles.push(SuggestSingle {
+                kind: "tag",
+                face: c.2,
+                name: c.3.clone(),
+                photo: photo.path.clone(),
+                sim: sim_opt,
+                best_other_name: bname,
+                best_other_sim: bsim,
+                reason: "Tagged in photo metadata",
+            })
+        }
+    }
+
+    // (b) `only` last unnamed face left in a photo with 1 remaining tagged/mentioned person
+    for photo in photos {
+        let pfaces = faces_by_photo.get_cloned(photo.path) ?? []
+        let unnamed: Vec<ff.core.FaceRecord> = []
+        for f in pfaces {
+            if !labels.names.contains("${f.id}") && !used_faces.contains(f.id) && f.size >= 40.0 {
+                unnamed.push(f.clone())
+            }
+        }
+        if unnamed.len() != 1 { continue }
+        let placed = placed_by_photo.get_cloned(photo.path) ?? Set.new()
+        let mentioned: Set<str> = Set.new()
+        for tag in photo.tags {
+            let r = tag.resolved.trim()
+            if !r.is_empty() && r != "_ignore" && !hidden.contains(r) {
+                mentioned.insert(move r)
+            }
+        }
+        let left: Vec<str> = []
+        for m in mentioned.items_view() {
+            if !placed.contains(m) { left.push(m.clone()) }
+        }
+        if left.len() != 1 { continue }
+        let target_name = left[0].clone()
+        let fid = unnamed[0].id
+        if rejected_pairs.contains("${fid}\x00${target_name}") { continue }
+        used_faces.insert(fid)
+        let (sim_opt, bname, bsim) = verify_single_face(emb, fid, target_name, all_protos)
+        singles.push(SuggestSingle {
+            kind: "only",
+            face: fid,
+            name: move target_name,
+            photo: photo.path.clone(),
+            sim: sim_opt,
+            best_other_name: bname,
+            best_other_sim: bsim,
+            reason: "Last unnamed face in this photo",
+        })
+    }
+
+    // (c) `alike` batches: best_s >= 0.45 and gap >= 0.10
+    let batch_cands: Map<str, Vec<(f64, f64, i64, f64, str)>> = Map.new()
+    if pcount > 1 {
+        for idx in 0..limit {
+            let f = faces[idx]
+            if labels.names.contains("${f.id}") || used_faces.contains(f.id) { continue }
+            if rejected_face_set.contains(f.id) { continue }
+            if f.size < 40.0 || f.score < 0.6 { continue }
+            if !scope.allows_face(f) { continue }
+            let bi = best_idx[idx]
+            if bi < 0 { continue }
+            let bs = best_sim[idx]
+            let gap = bs - second_sim[idx]
+            if bs < 0.45 || gap < 0.10 { continue }
+            let pname = all_protos.names[bi.to_u64()]
+            if hidden.contains(pname) || !scope.allows_name(pname) { continue }
+            if rejected_pairs.contains("${f.id}\x00${pname}") { continue }
+            if placed_by_photo.get_view(f.photo) is .Some(ps) {
+                if ps.contains(pname) { continue }
+            }
+            let list = batch_cands.get_cloned(pname) ?? []
+            list.push((bs, gap, f.id, f.size, f.photo.clone()))
+            batch_cands.insert(pname.clone(), move list)
+        }
+    }
+
+    let batches: Vec<SuggestBatch> = []
+    let alike_total: u64 = 0
+    for pname in batch_cands.keys_view() {
+        let rows = batch_cands.get_cloned(pname) ?? []
+        rows.sort_by { a, b =>
+            if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater }
+            else if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater }
+            else { a.2.cmp(b.2) }
+        }
+        // Dedup 1 face per photo
+        let seen_p: Set<str> = Set.new()
+        let picked: Vec<SuggestBatchFace> = []
+        let sim_sum = 0.0
+        for r in rows {
+            if seen_p.contains(r.4) { continue }
+            seen_p.insert(r.4.clone())
+            let sure = r.0 >= 0.55 && r.3 >= 60.0
+            sim_sum += r.0
+            picked.push(SuggestBatchFace { face: r.2, photo: r.4.clone(), sim: ff.core.round_dec(r.0, 3), sure })
+        }
+        if picked.is_empty() { continue }
+        picked.sort_by { a, b =>
+            if a.sure && !b.sure { .Less }
+            else if !a.sure && b.sure { .Greater }
+            else if a.sim > b.sim { .Less }
+            else if a.sim < b.sim { .Greater }
+            else { a.face.cmp(b.face) }
+        }
+        let total = picked.len()
+        alike_total += total
+        let avg = ff.core.round_dec(sim_sum / total.to_f64(), 3)
+        if picked.len() > 60 { picked.truncate(60) }
+
+        // Reference faces (up to 4)
+        let refs: Vec<i64> = []
+        for pi in 0..pcount {
+            if all_protos.names[pi] == pname {
+                let sids = all_protos.sample_ids[pi]
+                for i in 0..std.num.min(4, sids.len()) { refs.push(sids[i]) }
+                break
+            }
+        }
+        batches.push(SuggestBatch { name: pname.clone(), refs, faces: move picked, total, avg_sim: avg })
+    }
+
+    batches.sort_by { a, b =>
+        let c = b.total.cmp(a.total)
+        if c is .Equal { a.name.cmp(b.name) } else { c }
+    }
+
+    let tag_count: u64 = 0
+    let only_count: u64 = 0
+    for s in singles {
+        if s.kind == "tag" { tag_count += 1 } else { only_count += 1 }
+    }
+    singles.sort_by { a, b =>
+        let ka: u64 = if a.kind == "tag" { 0 } else { 1 }
+        let kb: u64 = if b.kind == "tag" { 0 } else { 1 }
+        if ka != kb { return ka.cmp(kb) }
+        let sa = -(a.sim ?? 0.35) + (if !a.best_other_name.is_empty() { 0.25 } else { 0.0 })
+        let sb = -(b.sim ?? 0.35) + (if !b.best_other_name.is_empty() { 0.25 } else { 0.0 })
+        if sa < sb { .Less } else if sa > sb { .Greater } else { a.face.cmp(b.face) }
+    }
+
+    SuggestView { singles, batches, tag_count, only_count, alike_count: alike_total }
+}
+
+priv fn verify_single_face(
+    emb: ff.core.Float32Matrix,
+    fid: i64,
+    suggested_name: str,
+    protos: PersonPrototypes,
+) -> (Option<f64>, str, f64) {
+    if fid < 0 || fid.to_u64() >= emb.rows || protos.names.is_empty() {
+        return (.None, "", 0.0)
+    }
+    let fv = emb.row_view(fid.to_u64())
+    let sug_sim: Option<f64> = .None
+    let best_name = ""
+    let best_s = -2.0
+    for pi in 0..protos.names.len() {
+        let mx = -2.0
+        for rid in protos.sample_ids[pi] {
+            let v = dot_f32(fv, emb.row_view(rid.to_u64()))
+            if v > mx { mx = v }
+        }
+        if protos.names[pi] == suggested_name {
+            sug_sim = .Some(ff.core.round_dec(mx, 3))
+        }
+        if mx > best_s {
+            best_s = mx
+            best_name = protos.names[pi].clone()
+        }
+    }
+    let warn_other = !best_name.is_empty() && best_name != suggested_name && best_s >= 0.4
+        && (if sug_sim is .Some(ss) { best_s - ss >= 0.08 } else { true })
+    if warn_other {
+        (sug_sim, best_name, ff.core.round_dec(best_s, 3))
+    } else {
+        (sug_sim, "", 0.0)
+    }
+}
+
+// ============================================================================
+// 5. Duplicate People Detection & Same-Photo Conflicts (`api_people_tools.py`)
+// ============================================================================
+
+pub struct NameKeyInfo {
+    pub key: str
+    pub spaceless: str
+    pub tokens: Vec<str>
+    pub suffixes: Vec<str>
+    pub had_fsid: bool
+    pub reversed: bool
+}
+
+priv fn normalize_suffix(tok: str) -> Option<str> {
+    match tok {
+        "jr" | "junior" => .Some("Jr."),
+        "sr" | "senior" => .Some("Sr."),
+        "ii" => .Some("II"),
+        "iii" => .Some("III"),
+        "iv" => .Some("IV"),
+        _ => .None,
+    }
+}
+
+/// Strip parenthesized FamilySearch ID `(XXXX-XXX)`, fold accents, handle `Last, First`, extract suffixes.
+pub fn parse_name_key(raw: str) -> NameKeyInfo {
+    // Strip trailing or embedded `(XXXX-XXX)`
+    let had_fsid = false
+    let cleaned = raw.clone()
+    if (try cleaned.find("(")).ok() is .Some(lp) {
+        if (try cleaned.find_from(")", lp)).ok() is .Some(rp) {
+            let inside = cleaned[(lp + 1)..rp].trim()
+            if ff.core.is_fs_pid_loose(ff.core.ascii_upper(inside)) {
+                had_fsid = true
+                let left = cleaned[0..lp].clone()
+                let right = cleaned[(rp + 1)..].clone()
+                cleaned = "$left $right"
+            }
+        }
+    }
+
+    let folded = ff.core.fold_text(cleaned).replace(".", "")
+    let raw_parts = folded.split(",")
+    let parts: Vec<str> = []
+    for p in raw_parts {
+        let t = p.trim()
+        if !t.is_empty() { parts.push(move t) }
+    }
+
+    let reversed = false
+    let ordered_text = if parts.len() > 1 {
+        let non_suf: Vec<u64> = []
+        for i in 0..parts.len() {
+            if normalize_suffix(ff.core.collapse_ws(parts[i])).is_none() {
+                non_suf.push(i)
+            }
+        }
+        if non_suf.len() == 2 && non_suf[0] == 0 {
+            reversed = true
+            let reordered: Vec<str> = [parts[non_suf[1]].clone(), parts[0].clone()]
+            for i in 0..parts.len() {
+                if i != 0 && i != non_suf[1] { reordered.push(parts[i].clone()) }
+            }
+            std.text.join(reordered, " ")
+        } else {
+            std.text.join(parts, " ")
+        }
+    } else {
+        folded
+    }
+
+    // Extract alphanumeric tokens & separate suffixes
+    let tokens: Vec<str> = []
+    let suffixes: Vec<str> = []
+    let n = ordered_text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = ordered_text.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            let start = i
+            while i < n {
+                let c = ordered_text.byte(i)
+                if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { i += 1 } else { break }
+            }
+            let tok = ordered_text[start..i].clone()
+            if normalize_suffix(tok) is .Some(sf) {
+                suffixes.push(move sf)
+            } else {
+                tokens.push(move tok)
+            }
+        } else {
+            i += 1
+        }
+    }
+    suffixes.sort()
+    let key = std.text.join(tokens.clone(), " ")
+    let spaceless = std.text.join(tokens.clone(), "")
+    NameKeyInfo { key, spaceless, tokens, suffixes, had_fsid, reversed }
+}
+
+/// Bounded Levenshtein edit distance (returns `limit + 1` if distance exceeds `limit`).
+pub fn edit_distance_bounded(a: str, b: str, limit: u64) -> u64 {
+    let la = a.len()
+    let lb = b.len()
+    let diff = if la > lb { la - lb } else { lb - la }
+    if diff > limit { return limit + 1 }
+    let prev = Vec.with_capacity<u64>(lb + 1)
+    for j in 0..=lb { prev.push(j) }
+    let cur = Vec.filled<u64>(lb + 1, 0)
+    for i in 1..=la {
+        cur[0] = i
+        let row_min = cur[0]
+        let ca = a.byte(i - 1)
+        for j in 1..=lb {
+            let cost: u64 = if ca == b.byte(j - 1) { 0 } else { 1 }
+            let del = prev[j] + 1
+            let ins = cur[j - 1] + 1
+            let sub = prev[j - 1] + cost
+            let m = std.num.min(del, std.num.min(ins, sub))
+            cur[j] = m
+            if m < row_min { row_min = m }
+        }
+        if row_min > limit { return limit + 1 }
+        for j in 0..=lb { prev[j] = cur[j] }
+    }
+    prev[lb]
+}
+
+pub struct DuplicatePair {
+    pub a: str
+    pub b: str
+    pub keep: str
+    pub strength: u64
+    pub sim: Option<f64>
+    pub reasons: Vec<str>
+    pub cautions: Vec<str>
+    pub samples_a: Vec<i64>
+    pub samples_b: Vec<i64>
+}
+
+priv fn suggest_keep_score(name: str, in_tree: bool, has_fsid: bool, face_count: u64) -> f64 {
+    let ki = parse_name_key(name)
+    let s = 0.0
+    if in_tree { s += 4.0 }
+    if has_fsid { s += 2.0 }
+    if !ki.had_fsid { s += 3.0 }
+    if name != ff.core.ascii_lower(name) { s += 1.0 }
+    s += std.num.min(face_count, 200).to_f64() / 100.0
+    s += 0.1 * ki.tokens.len().to_f64()
+    s
+}
+
+/// Find likely duplicate people across exact key, spelling (Levenshtein <= 2), middle-name inclusion, and face centroids (>= 0.6).
+pub fn find_duplicate_people(
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    emb: ff.core.Float32Matrix,
+    labels: ff.core.LabelsDoc,
+    tree: ff.core.TreeDoc,
+    identities: ff.core.PeopleDoc,
+    hidden: Set<str>,
+    dismissed_pairs: Set<str>, // "${a}\x00${b}" with a < b
+) -> Vec<DuplicatePair> {
+    let limit = std.num.min(faces.len(), emb.rows)
+    let person_faces: Map<str, Vec<i64>> = Map.new()
+    let person_album_photos: Map<str, Set<str>> = Map.new()
+    let is_fs: Map<str, bool> = Map.new()
+    for p in photos { is_fs.insert(p.path.clone(), p.is_familysearch()) }
+
+    for fk in labels.names.keys_view() {
+        let .Some(nv) = labels.names.get_view(fk) else { continue }
+        let name = nv.to_owned()
+        if name.is_empty() || name == "_ignore" || hidden.contains(name) { continue }
+        let .Some(fid) = (try std.num.parse_i64(fk)).ok() else { continue }
+        if fid < 0 || fid.to_u64() >= limit { continue }
+        let v = person_faces.get_cloned(name) ?? []
+        v.push(fid)
+        person_faces.insert(name.clone(), move v)
+        let ppath = faces[fid.to_u64()].photo
+        if !(is_fs.get_cloned(ppath) ?? false) {
+            let ps = person_album_photos.get_cloned(name) ?? Set.new()
+            ps.insert(ppath.clone())
+            person_album_photos.insert(move name, move ps)
+        }
+    }
+
+    let names_set: Set<str> = Set.new()
+    for n in person_faces.keys_view() { names_set.insert(n.clone()) }
+    for n in tree.people.keys_view() {
+        if !hidden.contains(n) { names_set.insert(n.clone()) }
+    }
+    let names: Vec<str> = []
+    for n in names_set.items_view() { names.push(n.clone()) }
+    names.sort()
+
+    // Precompute keys and centroids
+    let keys: Vec<NameKeyInfo> = []
+    let cents: Vec<Option<Vec<f64>>> = []
+    for n in names {
+        keys.push(parse_name_key(n))
+        let fids = person_faces.get_cloned(n) ?? []
+        cents.push(mean_unit_embedding(emb, fids.view_of()))
+    }
+
+    // Direct relations and siblings from tree
+    let direct_rel: Set<str> = Set.new()
+    let parents_of: Map<str, Vec<str>> = Map.new()
+    for edge in tree.parents {
+        direct_rel.insert("${edge.0}\x00${edge.1}")
+        direct_rel.insert("${edge.1}\x00${edge.0}")
+        let ps = parents_of.get_cloned(edge.1) ?? []
+        ps.push(edge.0.clone())
+        parents_of.insert(edge.1.clone(), move ps)
+    }
+    for edge in tree.partners {
+        direct_rel.insert("${edge.0}\x00${edge.1}")
+        direct_rel.insert("${edge.1}\x00${edge.0}")
+    }
+
+    let out: Vec<DuplicatePair> = []
+    for i in 0..names.len() {
+        for j in (i + 1)..names.len() {
+            let a = names[i]; let b = names[j]
+            if dismissed_pairs.contains("${a}\x00${b}") { continue }
+            let ka = keys[i]; let kb = keys[j]
+
+            let reasons: Vec<str> = []
+            let name_strength: u64 = 0
+            let has_name_or_middle = false
+            let diff_suffix = !ka.suffixes.is_empty() && !kb.suffixes.is_empty() && ka.suffixes != kb.suffixes
+
+            if !diff_suffix {
+                if !ka.spaceless.is_empty() && ka.spaceless == kb.spaceless {
+                    let one_suffix = ka.suffixes.is_empty() != kb.suffixes.is_empty()
+                    name_strength = if one_suffix { 2 } else { 3 }
+                    has_name_or_middle = true
+                    reasons.push(if one_suffix { "Same name (suffix differs)" } else { "Same normalized name" })
+                } else if ka.spaceless.len() >= 4 && kb.spaceless.len() >= 4
+                    && edit_distance_bounded(ka.spaceless, kb.spaceless, 2) <= 2 {
+                    name_strength = 1
+                    reasons.push("Similar spelling")
+                } else if ka.tokens.len() >= 2 && kb.tokens.len() >= 2
+                    && ka.tokens[0] == kb.tokens[0]
+                    && ka.tokens[ka.tokens.len() - 1] == kb.tokens[kb.tokens.len() - 1] {
+                    // Check strict token subset
+                    let sa: Set<str> = Set.new()
+                    for t in ka.tokens { sa.insert(t.clone()) }
+                    let sb: Set<str> = Set.new()
+                    for t in kb.tokens { sb.insert(t.clone()) }
+                    let a_sub_b = true
+                    for t in sa.items_view() { if !sb.contains(t) { a_sub_b = false } }
+                    let b_sub_a = true
+                    for t in sb.items_view() { if !sa.contains(t) { b_sub_a = false } }
+                    if (a_sub_b && sa.len() < sb.len()) || (b_sub_a && sb.len() < sa.len()) {
+                        name_strength = 1
+                        has_name_or_middle = true
+                        reasons.push("Middle name variation")
+                    }
+                }
+            }
+
+            let sim_opt: Option<f64> = if cents[i] is .Some(ca) && cents[j] is .Some(cb) {
+                .Some(ff.core.round_dec(dot_f64(ca.view_of(), cb.view_of()), 3))
+            } else { .None }
+            let face_strength: u64 = if sim_opt is .Some(s) {
+                if s >= 0.6 { reasons.push("Very similar faces"); 2 } else { 0 }
+            } else { 0 }
+
+            let strength = std.num.max(name_strength, face_strength)
+            if reasons.is_empty() { continue }
+
+            // Check relationship & photo cautions
+            let related = direct_rel.contains("${a}\x00${b}")
+            if related { continue }
+            let siblings = false
+            if parents_of.get_view(a) is .Some(pa) {
+                if parents_of.get_view(b) is .Some(pb) {
+                    for p in pa { if pb.contains(p) { siblings = true } }
+                }
+            }
+            let together: u64 = 0
+            if person_album_photos.get_view(a) is .Some(psa) {
+                if person_album_photos.get_view(b) is .Some(psb) {
+                    for p in psa.items_view() { if psb.contains(p) { together += 1 } }
+                }
+            }
+            let fsid_a = if identities.entries.get_view(a) is .Some(id) { ff.core.ascii_upper(id.familysearch_id.trim()) } else { "" }
+            let fsid_b = if identities.entries.get_view(b) is .Some(id) { ff.core.ascii_upper(id.familysearch_id.trim()) } else { "" }
+            let ids_differ = !fsid_a.is_empty() && !fsid_b.is_empty() && fsid_a != fsid_b
+
+            // Hard rejections matching api_people_tools.judge
+            if (strength <= 1 || name_strength == 0) && (together > 0 || siblings) { continue }
+            if siblings && !has_name_or_middle { continue }
+            if name_strength == 2 && together > 0 { continue }
+            if strength <= 1 {
+                if sim_opt is .Some(s) { if s < 0.3 { continue } }
+                if ids_differ { continue }
+            }
+
+            let cautions: Vec<str> = []
+            if siblings { cautions.push("Recorded as siblings in the family tree") }
+            if together > 0 { cautions.push("Appear together in $together album photo(s)") }
+            if sim_opt is .Some(s) { if s < 0.3 { cautions.push("Faces do not look alike") } }
+            if ids_differ { cautions.push("Linked to different FamilySearch IDs ($fsid_a vs $fsid_b)") }
+
+            let fa = person_faces.get_cloned(a) ?? []
+            let fb = person_faces.get_cloned(b) ?? []
+            let sa_score = suggest_keep_score(a, tree.people.contains(a), !fsid_a.is_empty(), fa.len())
+            let sb_score = suggest_keep_score(b, tree.people.contains(b), !fsid_b.is_empty(), fb.len())
+            let keep = if sb_score > sa_score { b.clone() } else { a.clone() }
+
+            let samp_a: Vec<i64> = []
+            for k in 0..std.num.min(4, fa.len()) { samp_a.push(fa[k]) }
+            let samp_b: Vec<i64> = []
+            for k in 0..std.num.min(4, fb.len()) { samp_b.push(fb[k]) }
+
+            out.push(DuplicatePair {
+                a: a.clone(),
+                b: b.clone(),
+                keep,
+                strength,
+                sim: sim_opt,
+                reasons,
+                cautions,
+                samples_a: move samp_a,
+                samples_b: move samp_b,
+            })
+        }
+    }
+
+    out.sort_by { x, y =>
+        let c = y.strength.cmp(x.strength)
+        if !(c is .Equal) { return c }
+        let sx = x.sim ?? -1.0
+        let sy = y.sim ?? -1.0
+        if sx > sy { .Less } else if sx < sy { .Greater } else { x.a.cmp(y.a) }
+    }
+    out
+}
+
+pub struct PhotoConflict {
+    pub photo: str
+    pub caption: str
+    pub faces: Vec<i64>
+}
+
+/// Find photos where `person_name` appears on more than one face.
+pub fn same_photo_conflicts(
+    person_name: str,
+    photos: [ff.core.PhotoRecord],
+    faces: [ff.core.FaceRecord],
+    labels: ff.core.LabelsDoc,
+) -> Vec<PhotoConflict> {
+    let caps = ff.core.photos_captions(photos)
+    let by_photo: Map<str, Vec<i64>> = Map.new()
+    for f in faces {
+        if (labels.names.get_cloned("${f.id}") ?? "") == person_name {
+            let v = by_photo.get_cloned(f.photo) ?? []
+            v.push(f.id)
+            by_photo.insert(f.photo.clone(), move v)
+        }
+    }
+    let out: Vec<PhotoConflict> = []
+    for p in by_photo.keys_view() {
+        if by_photo.get_cloned(p) is .Some(fids) {
+            if fids.len() > 1 {
+                out.push(PhotoConflict {
+                    photo: p.clone(),
+                    caption: caps.get_cloned(p) ?? "",
+                    faces: move fids,
+                })
+            }
+        }
+    }
+    out.sort_by { a, b => a.photo.cmp(b.photo) }
+    out
+}
