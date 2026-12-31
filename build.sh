@@ -7,7 +7,8 @@ cd "$(dirname "$0")"
 
 VERSION="0.1.0"
 SIGN_ID="${SIGN_IDENTITY:-}"
-NOTARY_PROFILE="${NOTARYTOOL_PROFILE:-}"
+DO_NOTARIZE=false
+NOTARY_PROFILE="${NOTARY_PROFILE:-nox-notary}"
 MAKE_ZIP=false
 DO_INSTALL=false
 
@@ -15,7 +16,16 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --version) VERSION="$2"; shift 2 ;;
     --sign) SIGN_ID="$2"; shift 2 ;;
-    --notarize) NOTARY_PROFILE="$2"; MAKE_ZIP=true; shift 2 ;;
+    --notarize)
+      DO_NOTARIZE=true
+      MAKE_ZIP=true
+      if [[ $# -gt 1 && "${2}" != --* ]]; then
+        NOTARY_PROFILE="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
     --zip) MAKE_ZIP=true; shift ;;
     --install) DO_INSTALL=true; shift ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -63,13 +73,13 @@ if $MAKE_ZIP; then
   rm -f "$ZIP_NAME"
   ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_NAME"
 
-  if [[ -n "$NOTARY_PROFILE" ]]; then
+  if $DO_NOTARIZE; then
     echo "Submitting $ZIP_NAME for notarization (profile: $NOTARY_PROFILE)..."
     xcrun notarytool submit "$ZIP_NAME" --keychain-profile "$NOTARY_PROFILE" --wait
     echo "Stapling notarization ticket to $APP..."
     xcrun stapler staple "$APP"
     xcrun stapler validate "$APP"
-    spctl --assess --type execute --verbose=2 "$APP" || true
+    spctl --assess --type execute --verbose=4 "$APP"
     # Re-zip the stapled .app bundle so Gatekeeper verifies offline too
     rm -f "$ZIP_NAME"
     ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_NAME"
